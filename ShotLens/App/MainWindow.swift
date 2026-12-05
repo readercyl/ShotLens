@@ -134,6 +134,13 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
     private var pendingSave: DispatchWorkItem?
     private var dockSwitch: SettingsSwitchControl?
     private var menuBarSwitch: SettingsSwitchControl?
+    private var offlineAccelerationSwitch: SettingsSwitchControl?
+    private var offlinePackStatusLabel: NSTextField?
+    private let offlinePackActionButton = SecondaryButton()
+    private var offlinePackState: AppleTranslationPackState = .notInstalled
+    private var offlinePackRefreshTask: Task<Void, Never>?
+    private var offlinePackPollTask: Task<Void, Never>?
+    private var offlineDownloadPresenterBox: AnyObject?
 
     /// 偏好是下次启动生效的依据，开关状态以此为准，不读当前运行中的策略。
     private var savedShowsInDock: Bool {
@@ -163,10 +170,18 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
             name: NSApplication.didBecomeActiveNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(offlineAvailabilityDidChange),
+            name: AppleTranslationEngine.didChangeAvailabilityNotification,
+            object: nil
+        )
     }
 
     deinit {
         automaticUpdateCheckTimer?.invalidate()
+        offlinePackRefreshTask?.cancel()
+        offlinePackPollTask?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -236,6 +251,9 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
         root.addArrangedSubview(makePermissionCard())
         root.addArrangedSubview(makeShortcutCard())
         root.addArrangedSubview(makeStartupCard())
+        if AppleTranslationEngine.isPlatformSupported {
+            root.addArrangedSubview(makeOfflineAccelerationCard())
+        }
         root.addArrangedSubview(makeAPICard())
 
         updateAPIExpandedState()
@@ -403,6 +421,40 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
         row.addArrangedSubview(spacer)
         row.addArrangedSubview(control)
         return row
+    }
+
+    private func makeOfflineAccelerationCard() -> NSView {
+        let card = makeCard(title: "离线加速", symbol: "bolt.fill")
+
+        let offlineSwitch = SettingsSwitchControl(frame: .zero)
+        offlineSwitch.isOn = AppleTranslationEngine.isOfflineAccelerationEnabled
+        offlineSwitch.onChange = { [weak offlineSwitch] in
+            guard let offlineSwitch else { return }
+            AppleTranslationEngine.isOfflineAccelerationEnabled = offlineSwitch.isOn
+            if offlineSwitch.isOn {
+                AppleTranslationEngine.shared.refreshAvailabilityAndPrewarm()
+            }
+        }
+        offlineAccelerationSwitch = offlineSwitch
+        card.addArrangedSubview(makeSwitchRow("本地离线翻译", control: offlineSwitch))
+
+        let status = label("", font: .systemFont(ofSize: 13, weight: .medium), color: .secondaryLabelColor)
+        offlinePackStatusLabel = status
+
+        applySecondaryButtonStyle(offlinePackActionButton)
+        setSecondaryButtonTitle(offlinePackActionButton, "下载")
+        offlinePackActionButton.target = self
+        offlinePackActionButton.action = #selector(offlinePackActionClicked)
+
+        let rightControl = makeRightControlContainer(width: SettingsStyle.controlWidth)
+        let rightSpacer = NSView()
+        rightSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        rightControl.addArrangedSubview(rightSpacer)
+        rightControl.addArrangedSubview(status)
+        rightControl.addArrangedSubview(offlinePackActionButton)
+
+        card.addArrangedSubview(makeSettingsRow("英文语言包", control: rightControl))
+        return card
     }
 
     private func makeShortcutCard() -> NSView {
@@ -822,7 +874,142 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
         }
         apiStatusDetailLabel?.stringValue = connectionDetailText ?? ""
         apiStatusDetailLabel?.isHidden = connectionDetailText?.isEmpty != false
+        refreshOfflineAccelerationUI()
         updateWindowHeight(animated: false)
+    }
+
+    @objc private func offlineAvailabilityDidChange() {
+        refreshOfflineAccelerationUI()
+    }
+
+    private func refreshOfflineAccelerationUI() {
+        guard AppleTranslationEngine.isPlatformSupported else { return }
+        offlineAccelerationSwitch?.isOn = AppleTranslationEngine.isOfflineAccelerationEnabled
+
+        if offlinePackState != .downloading {
+            offlinePackState = AppleTranslationEngine.shared.isEnglishInstalledCached ? .installed : .notInstalled
+        }
+        applyOfflinePackUIState()
+
+        offlinePackRefreshTask?.cancel()
+        offlinePackRefreshTask = Task { [weak self] in
+            let state = await AppleTranslationEngine.shared.queryEnglishPackState()
+            guard !Task.isCancelled, let self else { return }
+            await MainActor.run {
+                // 若系统已安装完成，必须退出下载中状态，避免永久卡在“下载中…”。
+                if state == .installed || self.offlinePackState != .downloading {
+                    if state == .installed {
+                        self.offlinePackPollTask?.cancel()
+                        self.offlinePackPollTask = nil
+                    }
+                    self.offlinePackState = state
+                    self.applyOfflinePackUIState()
+                }
+            }
+        }
+    }
+
+    private func startPollingOfflinePackInstalled() {
+        offlinePackPollTask?.cancel()
+        offlinePackPollTask = Task { [weak self] in
+            for _ in 0..<30 {
+                guard !Task.isCancelled, let self else { return }
+                let state = await AppleTranslationEngine.shared.queryEnglishPackState()
+                if Task.isCancelled { return }
+                if state == .installed {
+                    await MainActor.run {
+                        self.offlinePackState = .installed
+                        self.applyOfflinePackUIState()
+                        self.offlinePackPollTask = nil
+                    }
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+            guard !Task.isCancelled, let self else { return }
+            await MainActor.run {
+                if self.offlinePackState == .downloading {
+                    self.offlinePackState = AppleTranslationEngine.shared.isEnglishInstalledCached ? .installed : .notInstalled
+                    self.applyOfflinePackUIState()
+                }
+                self.offlinePackPollTask = nil
+            }
+        }
+    }
+
+    private func applyOfflinePackUIState() {
+        switch offlinePackState {
+        case .installed:
+            offlinePackStatusLabel?.stringValue = "● 已就绪"
+            offlinePackStatusLabel?.textColor = .systemGreen
+            setSecondaryButtonTitle(offlinePackActionButton, "系统语言")
+            offlinePackActionButton.isEnabled = true
+        case .downloading:
+            offlinePackStatusLabel?.stringValue = "● 下载中…"
+            offlinePackStatusLabel?.textColor = .secondaryLabelColor
+            setSecondaryButtonTitle(offlinePackActionButton, "下载中…")
+            offlinePackActionButton.isEnabled = false
+        case .notInstalled:
+            offlinePackStatusLabel?.stringValue = "● 未下载"
+            offlinePackStatusLabel?.textColor = .secondaryLabelColor
+            setSecondaryButtonTitle(offlinePackActionButton, "下载")
+            offlinePackActionButton.isEnabled = true
+        case .unsupportedOS:
+            break
+        }
+    }
+
+    @MainActor
+    @objc private func offlinePackActionClicked() {
+        if offlinePackState == .installed {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension") {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+        #if canImport(Translation)
+        if #available(macOS 15.0, *), let containerView = settingsDocument {
+            offlinePackPollTask?.cancel()
+            offlinePackState = .downloading
+            applyOfflinePackUIState()
+            let presenter: AppleTranslationDownloadPresenter
+            if let existing = offlineDownloadPresenterBox as? AppleTranslationDownloadPresenter {
+                presenter = existing
+            } else {
+                presenter = AppleTranslationDownloadPresenter()
+                offlineDownloadPresenterBox = presenter
+            }
+            // 安全超时：若窗口关闭或系统弹窗未回调，最多 20 秒后根据真实状态恢复按钮，绝不永久卡死。
+            let sheetWatchdog = Task { @MainActor [weak self, weak presenter] in
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard !Task.isCancelled, let self, self.offlinePackState == .downloading else { return }
+                presenter?.cancelPending()
+                let state = await AppleTranslationEngine.shared.queryEnglishPackState()
+                if !Task.isCancelled && self.offlinePackState == .downloading {
+                    self.offlinePackState = state
+                    self.applyOfflinePackUIState()
+                }
+            }
+            presenter.requestDownload(in: containerView) { [weak self] success in
+                sheetWatchdog.cancel()
+                guard let self else { return }
+                if success {
+                    // prepareTranslation 确认后系统后台异步下载，持续轮询直至真实变为 installed，避免先闪“已就绪”又退回“未下载”。
+                    self.offlinePackState = .downloading
+                    self.applyOfflinePackUIState()
+                    self.startPollingOfflinePackInstalled()
+                } else {
+                    self.offlinePackState = .notInstalled
+                    self.applyOfflinePackUIState()
+                    self.refreshOfflineAccelerationUI()
+                }
+            }
+            return
+        }
+        #endif
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     func currentDraftSettings() -> TranslationSettings {

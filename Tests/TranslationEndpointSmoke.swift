@@ -142,6 +142,11 @@ struct TranslationEndpointSmoke {
         try await assertConnectionCheckRejectsHTTPError()
         try await assertConnectionCheckExplainsMissingEndpointOrModel()
         try await assertConnectionCheckMarksRateLimitTransient()
+        try await assertSSEStreamingEmitsProgressiveTranslations()
+        try await assertSSEUnsupportedHostFallsBackToNonStreaming()
+        try await assertUnitSuffixedNumbersPassWithoutFalseRetry()
+        try await assertMagnitudeLossAndSubstringNumberMatchStillRejected()
+        try await assertSSESkippedZeroDoesNotShiftSlots()
 
         print("Translation endpoint smoke test passed.")
     }
@@ -1228,6 +1233,127 @@ struct TranslationEndpointSmoke {
         }
     }
 
+    @MainActor
+    private static func assertSSEStreamingEmitsProgressiveTranslations() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.sseChunks = [
+            "0\t第一行译文\n",
+            "1\t第二行译文\n",
+            "2\t第三行译文\n"
+        ]
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        var progressCounts: [Int] = []
+        let result = try await translator.translateAvailable(
+            ["First line text", "Second line text", "Third line text"],
+            context: [],
+            from: "en",
+            to: "zh-Hans",
+            onProgress: { progressCounts.append($0.completedCount) }
+        )
+        guard result.isComplete,
+              result.translations == ["第一行译文", "第二行译文", "第三行译文"],
+              progressCounts.contains(1),
+              MockOpenAIProtocol.requestBodies.first?.contains(#""stream":true"#) == true else {
+            throw TestFailure("Expected SSE streaming to emit progressive line translations, got \(result.translations), progress=\(progressCounts)")
+        }
+    }
+
+    private static func assertSSEUnsupportedHostFallsBackToNonStreaming() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.statusCodeQueue = [400, 200]
+        MockOpenAIProtocol.assistantContentQueue = ["", "0\t你好\n1\t世界"]
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-nostream.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        let result = try await translator.translateAvailable(
+            ["Hello", "World"],
+            context: [],
+            from: "en",
+            to: "zh-Hans",
+            onProgress: { _ in }
+        )
+        guard result.isComplete,
+              result.translations == ["你好", "世界"],
+              MockOpenAIProtocol.requestBodies.count == 2,
+              MockOpenAIProtocol.requestBodies[0].contains(#""stream":true"#),
+              !MockOpenAIProtocol.requestBodies[1].contains(#""stream":true"#) else {
+            throw TestFailure("Expected unsupported streaming host to fall back cleanly to non-streaming, requests=\(MockOpenAIProtocol.requestBodies.count)")
+        }
+    }
+
+    private static func assertUnitSuffixedNumbersPassWithoutFalseRetry() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContent = "0\t第一轮在 5 秒内快 10 倍，处理 1000 项"
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        let result = try await translator.translate(
+            ["1st round is 10x faster in 5s across 1,000 items"],
+            from: "en",
+            to: "zh-Hans"
+        )
+        guard result == ["第一轮在 5 秒内快 10 倍，处理 1000 项"],
+              MockOpenAIProtocol.requestBodies.count == 1 else {
+            throw TestFailure("Expected unit-suffixed numbers translated naturally to pass without false retry, requests=\(MockOpenAIProtocol.requestBodies.count)")
+        }
+    }
+
+    private static func assertMagnitudeLossAndSubstringNumberMatchStillRejected() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContent = "0\t共 2 项，耗时 15 秒"
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        do {
+            _ = try await translator.translate(["2k items in 5s"], from: "en", to: "zh-Hans")
+            throw TestFailure("Expected magnitude loss (2k -> 2) and substring match (5s -> 15) to be rejected")
+        } catch is TestFailure {
+            throw TestFailure("Expected magnitude loss (2k -> 2) and substring match (5s -> 15) to be rejected")
+        } catch {
+            guard MockOpenAIProtocol.requestBodies.count == 2 else {
+                throw TestFailure("Expected bounded recovery retry on number mismatch")
+            }
+        }
+    }
+
+    @MainActor
+    private static func assertSSESkippedZeroDoesNotShiftSlots() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.sseChunks = [
+            "1\t第二行译文\n",
+            "2\t第三行译文\n"
+        ]
+        MockOpenAIProtocol.assistantContentQueue = ["", "0\t第一行译文"]
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        var snapshots: [[String?]] = []
+        let result = try await translator.translateAvailable(
+            ["First line", "Second line", "Third line"],
+            context: [],
+            from: "en",
+            to: "zh-Hans",
+            onProgress: { snapshots.append($0.translations) }
+        )
+        guard snapshots.allSatisfy({ $0[0] != "第二行译文" }),
+              result.translations[1] == "第二行译文",
+              result.translations[2] == "第三行译文" else {
+            throw TestFailure("Skipped item 0 during SSE must never shift item 1 into slot 0: snapshots=\(snapshots)")
+        }
+    }
+
     private static func restore(_ value: Any?, forKey key: String) {
         let defaults = UserDefaults.standard
         if let value {
@@ -1267,6 +1393,7 @@ private final class MockOpenAIProtocol: URLProtocol {
     private static var maxConcurrentRequests = 0
     static var assistantContent = "0\t你好\n1\t世界"
     static var assistantContentQueue: [String] = []
+    static var sseChunks: [String] = []
     static var chatStatusCode = 200
     static var modelsStatusCode = 200
     static var statusCodeQueue: [Int] = []
@@ -1326,6 +1453,7 @@ private final class MockOpenAIProtocol: URLProtocol {
         maxConcurrentRequests = 0
         assistantContent = "0\t你好\n1\t世界"
         assistantContentQueue = []
+        sseChunks = []
         chatStatusCode = 200
         modelsStatusCode = 200
         statusCodeQueue = []
@@ -1335,6 +1463,7 @@ private final class MockOpenAIProtocol: URLProtocol {
 
     override class func canInit(with request: URLRequest) -> Bool {
         request.url?.host == "shotlens-test.local"
+            || request.url?.host == "shotlens-nostream.local"
             || request.url?.host == "api.xiaomimimo.com"
             || request.url?.host == "api.deepseek.com"
     }
@@ -1373,6 +1502,42 @@ private final class MockOpenAIProtocol: URLProtocol {
         Self.activeRequests += 1
         Self.maxConcurrentRequests = max(Self.maxConcurrentRequests, Self.activeRequests)
         Self.lock.unlock()
+
+        let chunks: [String]
+        Self.lock.lock()
+        chunks = Self.sseChunks
+        Self.lock.unlock()
+
+        if statusCode == 200, !chunks.isEmpty {
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/event-stream; charset=utf-8"]
+            )!
+            let finishSSE = { [self] in
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                for chunk in chunks {
+                    let eventObj: [String: Any] = [
+                        "choices": [["delta": ["content": chunk]]]
+                    ]
+                    let json = String(data: try! JSONSerialization.data(withJSONObject: eventObj), encoding: .utf8)!
+                    let frame = "data: \(json)\n\n"
+                    client?.urlProtocol(self, didLoad: Data(frame.utf8))
+                }
+                client?.urlProtocol(self, didLoad: Data("data: [DONE]\n\n".utf8))
+                client?.urlProtocolDidFinishLoading(self)
+                Self.lock.lock()
+                Self.activeRequests -= 1
+                Self.lock.unlock()
+            }
+            if delay > 0 {
+                DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: finishSSE)
+            } else {
+                finishSSE()
+            }
+            return
+        }
 
         let body: String = statusCode == 200
             ? try! String(data: JSONSerialization.data(withJSONObject: [

@@ -38,12 +38,13 @@ struct ScreenshotCapture {
         guard let screen = screen(containing: mouseLocation) else {
             return nil
         }
-        let image = try await captureDisplayImage(for: screen)
+        let (image, method) = try await captureDisplayImage(for: screen)
         ShotLensLogger.event(
             "capture_display_resolved",
             stage: "capture",
             outcome: "success",
             fields: [
+                "capture_method": method,
                 "image_width": String(image.width),
                 "image_height": String(image.height)
             ]
@@ -53,6 +54,17 @@ struct ScreenshotCapture {
             image: image,
             screenRect: screen.frame
         )
+    }
+
+    static func prewarmDisplayCacheIfAuthorized() {
+        guard CGPreflightScreenCaptureAccess() else { return }
+        if #available(macOS 26.0, *) {
+            // macOS 26+ uses direct captureScreenshot(rect:configuration:), no SCShareableContent prewarm needed.
+            return
+        }
+        Task.detached(priority: .utility) {
+            _ = try? await DisplayCaptureFilterCache.shared.refreshDisplays()
+        }
     }
 
     func crop(
@@ -121,21 +133,62 @@ struct ScreenshotCapture {
             .appendingPathExtension("png")
     }
 
-    private func captureDisplayImage(for screen: NSScreen) async throws -> CGImage {
+    private func captureDisplayImage(for screen: NSScreen) async throws -> (CGImage, String) {
         guard let displayID = displayID(for: screen) else {
             throw ScreenshotCaptureError.emptyImage
         }
 
-        let content = try await SCShareableContent.current
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+        if #available(macOS 26.0, *) {
+            if let image = try? await captureDisplayRectMacOS26(displayID: displayID, screen: screen) {
+                return (image, "sc_rect")
+            }
+        }
+
+        if let cachedFilter = await DisplayCaptureFilterCache.shared.cachedFilter(for: displayID) {
+            do {
+                let image = try await captureWithFilter(cachedFilter, screen: screen)
+                return (image, "sc_cached_filter")
+            } catch {
+                await DisplayCaptureFilterCache.shared.invalidate()
+            }
+        }
+
+        let freshFilter = try await DisplayCaptureFilterCache.shared.freshFilter(for: displayID)
+        let image = try await captureWithFilter(freshFilter, screen: screen)
+        return (image, "sc_fresh_filter")
+    }
+
+    @available(macOS 26.0, *)
+    private func captureDisplayRectMacOS26(displayID: CGDirectDisplayID, screen: NSScreen) async throws -> CGImage {
+        let bounds = CGDisplayBounds(displayID)
+        let scale = max(screen.backingScaleFactor, 1.0)
+        let configuration = SCScreenshotConfiguration()
+        configuration.width = max(1, Int(ceil(bounds.width * scale)))
+        configuration.height = max(1, Int(ceil(bounds.height * scale)))
+        configuration.showsCursor = false
+        configuration.dynamicRange = .sdr
+        configuration.displayIntent = .local
+
+        let output: SCScreenshotOutput = try await withCheckedThrowingContinuation { continuation in
+            SCScreenshotManager.captureScreenshot(rect: bounds, configuration: configuration) { output, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                guard let output else {
+                    continuation.resume(throwing: ScreenshotCaptureError.emptyImage)
+                    return
+                }
+                continuation.resume(returning: output)
+            }
+        }
+        guard let image = output.sdrImage else {
             throw ScreenshotCaptureError.emptyImage
         }
+        return image
+    }
 
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        if #available(macOS 14.2, *) {
-            filter.includeMenuBar = true
-        }
-
+    private func captureWithFilter(_ filter: SCContentFilter, screen: NSScreen) async throws -> CGImage {
         let displayScale = max(CGFloat(filter.pointPixelScale), screen.backingScaleFactor, 1.0)
         let configuration = SCStreamConfiguration()
         configuration.width = max(1, Int(ceil(filter.contentRect.width * displayScale)))
@@ -146,8 +199,7 @@ struct ScreenshotCapture {
         configuration.queueDepth = 1
         configuration.captureResolution = .best
 
-        let image = try await captureImage(contentFilter: filter, configuration: configuration)
-        return normalizedCopy(of: image) ?? image
+        return try await captureImage(contentFilter: filter, configuration: configuration)
     }
 
     private func captureImage(
@@ -223,6 +275,28 @@ struct ScreenshotCapture {
 }
 
 enum SelectionGeometry {
+    /// 与 `ScreenshotCapture.crop` 保持完全一致的整屏像素裁剪矩形计算，
+    /// 供全屏预 OCR 结果 1:1 精确映射回用户选区。
+    static func cropPixelRect(
+        for rect: CGRect,
+        in frozenSnapshot: FrozenScreenshot
+    ) -> CGRect? {
+        let scaleX = CGFloat(frozenSnapshot.image.width) / max(frozenSnapshot.screenRect.width, 1)
+        let scaleY = CGFloat(frozenSnapshot.image.height) / max(frozenSnapshot.screenRect.height, 1)
+        let minX = max(0, floor((rect.minX - frozenSnapshot.screenRect.minX) * scaleX))
+        let maxX = min(
+            CGFloat(frozenSnapshot.image.width),
+            ceil((rect.maxX - frozenSnapshot.screenRect.minX) * scaleX)
+        )
+        let minY = max(0, floor((frozenSnapshot.screenRect.maxY - rect.maxY) * scaleY))
+        let maxY = min(
+            CGFloat(frozenSnapshot.image.height),
+            ceil((frozenSnapshot.screenRect.maxY - rect.minY) * scaleY)
+        )
+        guard maxX > minX, maxY > minY else { return nil }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
     /// 给 OCR 留出字形上下文，但保持最终归属仍由用户原始框选决定。
     static func expandedRect(for selection: CGRect, within screenRect: CGRect) -> CGRect {
         let shortestSide = min(selection.width, selection.height)
@@ -323,6 +397,60 @@ enum SelectionGeometry {
 
 private extension CGRect {
     var mid: CGPoint { CGPoint(x: midX, y: midY) }
+}
+
+private actor DisplayCaptureFilterCache {
+    static let shared = DisplayCaptureFilterCache()
+
+    private var filtersByDisplayID: [CGDirectDisplayID: SCContentFilter] = [:]
+    private var observerInstalled = false
+
+    private func installScreenChangeObserverIfNeeded() {
+        guard !observerInstalled else { return }
+        observerInstalled = true
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            Task {
+                await DisplayCaptureFilterCache.shared.invalidate()
+            }
+        }
+    }
+
+    func cachedFilter(for displayID: CGDirectDisplayID) -> SCContentFilter? {
+        installScreenChangeObserverIfNeeded()
+        return filtersByDisplayID[displayID]
+    }
+
+    func invalidate() {
+        filtersByDisplayID.removeAll(keepingCapacity: true)
+    }
+
+    @discardableResult
+    func refreshDisplays() async throws -> [CGDirectDisplayID: SCContentFilter] {
+        installScreenChangeObserverIfNeeded()
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        var updated: [CGDirectDisplayID: SCContentFilter] = [:]
+        for display in content.displays {
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            if #available(macOS 14.2, *) {
+                filter.includeMenuBar = true
+            }
+            updated[display.displayID] = filter
+        }
+        filtersByDisplayID = updated
+        return updated
+    }
+
+    func freshFilter(for displayID: CGDirectDisplayID) async throws -> SCContentFilter {
+        let updated = try await refreshDisplays()
+        guard let filter = updated[displayID] else {
+            throw ScreenshotCaptureError.emptyImage
+        }
+        return filter
+    }
 }
 
 private enum ScreenshotCaptureError: LocalizedError {

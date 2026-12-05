@@ -15,6 +15,7 @@
 		AA100000000000000000000C /* InProcessSelectionOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA200000000000000000000C /* InProcessSelectionOverlay.swift */; };
 		2F97AF1B16D3F0F613C1C2CF /* ClipboardManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F13450B6D333B20F2D8454CE /* ClipboardManager.swift */; };
 		AA1000000000000000000002 /* LLMTranslator.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000002 /* LLMTranslator.swift */; };
+		AA1000000000000000000015 /* AppleTranslationProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000015 /* AppleTranslationProvider.swift */; };
 		AA1000000000000000000004 /* ShotLensLanguage.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000004 /* ShotLensLanguage.swift */; };
 		AA1000000000000000000005 /* ShotLensLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000005 /* ShotLensLogger.swift */; };
 		AA1000000000000000000013 /* TranslationContentPlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000000000000000000013 /* TranslationContentPlanner.swift */; };
@@ -41,6 +42,7 @@
 		AA200000000000000000000C /* InProcessSelectionOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InProcessSelectionOverlay.swift; sourceTree = "<group>"; };
 		F13450B6D333B20F2D8454CE /* ClipboardManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardManager.swift; sourceTree = "<group>"; };
 		AA2000000000000000000002 /* LLMTranslator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LLMTranslator.swift; sourceTree = "<group>"; };
+		AA2000000000000000000015 /* AppleTranslationProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleTranslationProvider.swift; sourceTree = "<group>"; };
 		AA2000000000000000000004 /* ShotLensLanguage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShotLensLanguage.swift; sourceTree = "<group>"; };
 		AA2000000000000000000005 /* ShotLensLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShotLensLogger.swift; sourceTree = "<group>"; };
 		AA2000000000000000000013 /* TranslationContentPlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationContentPlanner.swift; sourceTree = "<group>"; };
@@ -94,6 +96,7 @@
 				AA200000000000000000000C /* InProcessSelectionOverlay.swift */,
 				F13450B6D333B20F2D8454CE /* ClipboardManager.swift */,
 				AA2000000000000000000002 /* LLMTranslator.swift */,
+				AA2000000000000000000015 /* AppleTranslationProvider.swift */,
 				AA2000000000000000000004 /* ShotLensLanguage.swift */,
 				AA2000000000000000000005 /* ShotLensLogger.swift */,
 				AA2000000000000000000013 /* TranslationContentPlanner.swift */,
@@ -217,6 +220,7 @@
 				AA100000000000000000000C /* InProcessSelectionOverlay.swift in Sources */,
 				2F97AF1B16D3F0F613C1C2CF /* ClipboardManager.swift in Sources */,
 				AA1000000000000000000002 /* LLMTranslator.swift in Sources */,
+				AA1000000000000000000015 /* AppleTranslationProvider.swift in Sources */,
 				AA1000000000000000000004 /* ShotLensLanguage.swift in Sources */,
 				AA1000000000000000000005 /* ShotLensLogger.swift in Sources */,
 				AA1000000000000000000013 /* TranslationContentPlanner.swift in Sources */,

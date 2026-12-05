@@ -185,6 +185,24 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
         )
     }
 
+    @MainActor
+    func prewarmBackgroundPatches(for blocks: [TextBlock]) {
+        contentView?.prewarmBackgroundPatches(for: blocks)
+    }
+
+    @MainActor
+    func silentlyRefineTranslatedBlocks(_ blocks: [TranslatedBlock]) {
+        guard controlPhase == .success, !isRetranslating, !blocks.isEmpty else { return }
+        guard let contentView else { return }
+        let currentTexts = contentView.translatedBlocks.map(\.translatedText)
+        let updatedTexts = blocks.map(\.translatedText)
+        guard currentTexts != updatedTexts else { return }
+        contentView.setTranslatedBlocks(blocks)
+        if isShowingTranslation {
+            contentView.displayIfNeeded()
+        }
+    }
+
     @discardableResult
     @MainActor
     func setTranslatedBlocks(
@@ -1956,6 +1974,44 @@ final class OverlayContentView: NSView {
         needsDisplay = true
     }
 
+    /// 在翻译网络/推理等待期间，提前在后台线程并行计算文字区域的背景修复补丁，
+    /// 译文到达后 `draw(_:)` 直接命中缓存，将主线程渲染耗时压至 1–3 ms。
+    func prewarmBackgroundPatches(for blocks: [TextBlock]) {
+        guard let screenshot, !blocks.isEmpty else { return }
+        let targets: [(OverlayBackgroundCacheKey, CGRect, TextBlockVisualStyle)] = blocks.compactMap { block in
+            let key = OverlayBackgroundCacheKey(block.boundingBox)
+            guard restoredBackgroundCache[key] == nil, !missingBackgroundCache.contains(key) else {
+                return nil
+            }
+            return (key, block.boundingBox, block.visualStyle)
+        }
+        guard !targets.isEmpty else { return }
+        Task.detached(priority: .userInitiated) { [weak self, screenshot] in
+            var computed: [(OverlayBackgroundCacheKey, CGImage?)] = []
+            computed.reserveCapacity(targets.count)
+            for (key, rect, style) in targets {
+                if Task.isCancelled { return }
+                let patch = OverlayTextBackgroundRestorer.restoredPatch(
+                    from: screenshot,
+                    pixelRect: rect,
+                    sourceStyle: style
+                )
+                computed.append((key, patch))
+            }
+            let finalComputed = computed
+            await MainActor.run { [weak self] in
+                guard let self, self.screenshot === screenshot else { return }
+                for (key, patch) in finalComputed {
+                    if let patch {
+                        self.restoredBackgroundCache[key] = patch
+                    } else {
+                        self.missingBackgroundCache.insert(key)
+                    }
+                }
+            }
+        }
+    }
+
     fileprivate func setDisplayMode(_ mode: OverlayDisplayMode) {
         displayMode = mode
         needsDisplay = true
@@ -2331,46 +2387,88 @@ enum OverlayTextBackgroundRestorer {
             ((sampleHeight - 1) * sampleWidth) * 4,
             ((sampleHeight * sampleWidth) - 1) * 4
         ]
-        let reference = averageColor(at: cornerIndexes, pixels: samplePixels)
+        let ref = averageColor(at: cornerIndexes, pixels: samplePixels)
+        let refR = Float(ref.red)
+        let refG = Float(ref.green)
+        let refB = Float(ref.blue)
+        let inv255: Float = 1.0 / 255.0
 
-        for y in 0..<targetHeight {
-            let verticalAmount = targetHeight == 1 ? 0.5 : Double(y) / Double(targetHeight - 1)
+        // 预先缓存每列的上下边界颜色与距离（O(W)）以及每行的左右边界颜色与距离（O(H)），
+        // 避免在 W×H 内层循环重复读取边界与开方。
+        struct RGBFloat {
+            let r: Float
+            let g: Float
+            let b: Float
+        }
+
+        @inline(__always)
+        func dist(_ a: RGBFloat, _ b: RGBFloat) -> Float {
+            let dr = a.r - b.r
+            let dg = a.g - b.g
+            let db = a.b - b.b
+            return (dr * dr + dg * dg + db * db).squareRoot()
+        }
+
+        var topCols = [RGBFloat]()
+        var botCols = [RGBFloat]()
+        var colVDist = [Float]()
+        topCols.reserveCapacity(targetWidth)
+        botCols.reserveCapacity(targetWidth)
+        colVDist.reserveCapacity(targetWidth)
+
+        samplePixels.withUnsafeBufferPointer { src in
             for x in 0..<targetWidth {
-                let sampleX = offsetX + x
-                let topIndex = (topSampleY * sampleWidth + sampleX) * 4
-                let bottomIndex = (bottomSampleY * sampleWidth + sampleX) * 4
-                let vertical = interpolatedColor(
-                    pixels: samplePixels,
-                    topIndex: topIndex,
-                    bottomIndex: bottomIndex,
-                    amount: verticalAmount
-                )
-                let sampleY = offsetY + y
-                let leftIndex = (sampleY * sampleWidth + leftSampleX) * 4
-                let rightIndex = (sampleY * sampleWidth + rightSampleX) * 4
-                let horizontalAmount = targetWidth == 1 ? 0.5 : Double(x) / Double(targetWidth - 1)
-                let horizontal = interpolatedColor(
-                    pixels: samplePixels,
-                    topIndex: leftIndex,
-                    bottomIndex: rightIndex,
-                    amount: horizontalAmount
-                )
-                let verticalBoundaryDistance = colorDistance(
-                    color(at: topIndex, pixels: samplePixels),
-                    color(at: bottomIndex, pixels: samplePixels)
-                )
-                let horizontalBoundaryDistance = colorDistance(
-                    color(at: leftIndex, pixels: samplePixels),
-                    color(at: rightIndex, pixels: samplePixels)
-                )
-                let verticalScore = verticalBoundaryDistance + colorDistance(vertical, reference) * 0.35
-                let horizontalScore = horizontalBoundaryDistance + colorDistance(horizontal, reference) * 0.35
-                let predicted = verticalScore <= horizontalScore ? vertical : horizontal
-                let outputIndex = (y * targetWidth + x) * 4
-                output[outputIndex] = UInt8((predicted.red * 255).rounded().clamped(to: 0...255))
-                output[outputIndex + 1] = UInt8((predicted.green * 255).rounded().clamped(to: 0...255))
-                output[outputIndex + 2] = UInt8((predicted.blue * 255).rounded().clamped(to: 0...255))
-                output[outputIndex + 3] = 255
+                let sx = offsetX + x
+                let tIdx = (topSampleY * sampleWidth + sx) * 4
+                let bIdx = (bottomSampleY * sampleWidth + sx) * 4
+                let tc = RGBFloat(r: Float(src[tIdx]) * inv255, g: Float(src[tIdx + 1]) * inv255, b: Float(src[tIdx + 2]) * inv255)
+                let bc = RGBFloat(r: Float(src[bIdx]) * inv255, g: Float(src[bIdx + 1]) * inv255, b: Float(src[bIdx + 2]) * inv255)
+                topCols.append(tc)
+                botCols.append(bc)
+                colVDist.append(dist(tc, bc))
+            }
+
+            let hStep: Float = targetWidth == 1 ? 0.5 : 1.0 / Float(targetWidth - 1)
+            let vStep: Float = targetHeight == 1 ? 0.5 : 1.0 / Float(targetHeight - 1)
+            let refColor = RGBFloat(r: refR, g: refG, b: refB)
+
+            output.withUnsafeMutableBufferPointer { dst in
+                for y in 0..<targetHeight {
+                    let vAmount: Float = targetHeight == 1 ? 0.5 : Float(y) * vStep
+                    let vInv: Float = 1.0 - vAmount
+                    let sy = offsetY + y
+                    let lIdx = (sy * sampleWidth + leftSampleX) * 4
+                    let rIdx = (sy * sampleWidth + rightSampleX) * 4
+                    let lc = RGBFloat(r: Float(src[lIdx]) * inv255, g: Float(src[lIdx + 1]) * inv255, b: Float(src[lIdx + 2]) * inv255)
+                    let rc = RGBFloat(r: Float(src[rIdx]) * inv255, g: Float(src[rIdx + 1]) * inv255, b: Float(src[rIdx + 2]) * inv255)
+                    let hDist = dist(lc, rc)
+                    let rowBase = y * targetWidth * 4
+
+                    for x in 0..<targetWidth {
+                        let tc = topCols[x]
+                        let bc = botCols[x]
+                        let vColor = RGBFloat(
+                            r: tc.r * vInv + bc.r * vAmount,
+                            g: tc.g * vInv + bc.g * vAmount,
+                            b: tc.b * vInv + bc.b * vAmount
+                        )
+                        let hAmount: Float = targetWidth == 1 ? 0.5 : Float(x) * hStep
+                        let hInv: Float = 1.0 - hAmount
+                        let hColor = RGBFloat(
+                            r: lc.r * hInv + rc.r * hAmount,
+                            g: lc.g * hInv + rc.g * hAmount,
+                            b: lc.b * hInv + rc.b * hAmount
+                        )
+                        let vScore = colVDist[x] + dist(vColor, refColor) * 0.35
+                        let hScore = hDist + dist(hColor, refColor) * 0.35
+                        let chosen = vScore <= hScore ? vColor : hColor
+                        let outIdx = rowBase + x * 4
+                        dst[outIdx] = UInt8(min(255, max(0, Int((chosen.r * 255.0).rounded()))))
+                        dst[outIdx + 1] = UInt8(min(255, max(0, Int((chosen.g * 255.0).rounded()))))
+                        dst[outIdx + 2] = UInt8(min(255, max(0, Int((chosen.b * 255.0).rounded()))))
+                        dst[outIdx + 3] = 255
+                    }
+                }
             }
         }
         return makeImage(width: targetWidth, height: targetHeight, pixels: output)

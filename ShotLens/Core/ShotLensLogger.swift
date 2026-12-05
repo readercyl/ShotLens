@@ -39,14 +39,15 @@ enum ShotLensLogger {
     private static let maxFileBytes: UInt64 = 5 * 1_024 * 1_024
     private static let backupCount = 3
     private static let allowedFieldKeys: Set<String> = [
-        "action", "app_version", "attempt", "batch_count", "cache_hit", "character_count",
-        "completed_count", "concurrency", "context_count", "display_block_count", "duration_ms",
-        "enhanced_pass", "endpoint_host", "error_code", "error_domain", "error_number", "event_source",
-        "http_status", "image_height", "image_width", "ocr_block_count", "os_version", "outcome",
-        "overflow_count", "provider", "recovery", "render_mode", "scenario", "screen_count",
-        "selected_block_count", "selection_height", "selection_width", "semantic_block_count", "stage",
-        "total_count", "total_duration_ms", "trigger", "render_duration_ms", "font_size",
-        "required_height", "available_height"
+        "action", "app_version", "attempt", "batch_count", "cache_hit", "capture_method",
+        "character_count", "clipboard_ms", "completed_count", "concurrency", "context_count",
+        "crop_ms", "display_block_count", "duration_ms", "enhanced_pass", "endpoint_host",
+        "error_code", "error_domain", "error_number", "event_source", "first_result_ms",
+        "http_status", "image_height", "image_width", "ocr_block_count", "ocr_mode", "os_version",
+        "outcome", "overflow_count", "provider", "recovery", "render_mode", "scenario",
+        "screen_count", "selected_block_count", "selection_height", "selection_width",
+        "semantic_block_count", "stage", "total_count", "total_duration_ms", "translation_engine",
+        "trigger", "render_duration_ms", "font_size", "required_height", "available_height"
     ]
 
     static var diagnosticDirectoryURL: URL {

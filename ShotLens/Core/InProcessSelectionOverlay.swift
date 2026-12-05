@@ -100,43 +100,66 @@ private final class InProcessSelectionWindow: NSPanel {
 
 private final class InProcessSelectionView: NSView {
     var screenOrigin: CGPoint = .zero
-    var backgroundImage: CGImage?
+    var backgroundImage: CGImage? {
+        didSet {
+            if let backgroundImage {
+                backgroundImageView.image = NSImage(cgImage: backgroundImage, size: bounds.size)
+            } else {
+                backgroundImageView.image = nil
+            }
+        }
+    }
     var onComplete: ((CGRect?) -> Void)?
 
+    private let backgroundImageView: NonInteractiveImageView
+    private let overlayView: SelectionDimOverlayView
     private var startPoint: CGPoint = .zero
-    private var selectionRect: CGRect?
+    private var selectionRect: CGRect? {
+        didSet {
+            overlayView.selectionRect = selectionRect
+        }
+    }
     private var isDragging = false
 
     override var isFlipped: Bool { true }
-    override var isOpaque: Bool { false }
+    override var isOpaque: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        backgroundImageView = NonInteractiveImageView(frame: CGRect(origin: .zero, size: frameRect.size))
+        overlayView = SelectionDimOverlayView(frame: CGRect(origin: .zero, size: frameRect.size))
+        super.init(frame: frameRect)
+        wantsLayer = true
+        backgroundImageView.wantsLayer = true
+        backgroundImageView.imageScaling = .scaleAxesIndependently
+        backgroundImageView.autoresizingMask = [.width, .height]
+        addSubview(backgroundImageView)
+        overlayView.autoresizingMask = [.width, .height]
+        addSubview(overlayView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        backgroundImageView.frame = bounds
+        overlayView.frame = bounds
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let localPoint = convert(point, from: superview)
+        return bounds.contains(localPoint) ? self : nil
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        if let backgroundImage {
-            NSImage(cgImage: backgroundImage, size: bounds.size).draw(in: bounds)
-        }
-
-        NSColor.black.withAlphaComponent(0.36).setFill()
-        bounds.fill()
-
-        if let selectionRect {
-            NSColor.white.withAlphaComponent(0.12).setFill()
-            selectionRect.fill()
-            NSColor.white.setStroke()
-            let border = NSBezierPath(rect: selectionRect)
-            border.lineWidth = 1
-            border.stroke()
-        }
     }
 
     override func mouseDown(with event: NSEvent) {
         startPoint = convert(event.locationInWindow, from: nil)
         selectionRect = nil
         isDragging = true
-        needsDisplay = true
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -148,7 +171,6 @@ private final class InProcessSelectionView: NSView {
             width: abs(current.x - startPoint.x),
             height: abs(current.y - startPoint.y)
         )
-        needsDisplay = true
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -169,5 +191,47 @@ private final class InProcessSelectionView: NSView {
             height: rect.height
         )
         onComplete?(screenRect)
+    }
+}
+
+private final class NonInteractiveImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
+private final class SelectionDimOverlayView: NSView {
+    var selectionRect: CGRect? {
+        didSet {
+            if let old = oldValue, let current = selectionRect {
+                setNeedsDisplay(old.union(current).insetBy(dx: -4, dy: -4))
+            } else {
+                needsDisplay = true
+            }
+        }
+    }
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.withAlphaComponent(0.36).setFill()
+        dirtyRect.fill()
+
+        if let selectionRect {
+            let intersection = selectionRect.intersection(dirtyRect)
+            if !intersection.isNull {
+                NSColor.white.withAlphaComponent(0.12).setFill()
+                intersection.fill()
+            }
+            NSColor.white.setStroke()
+            let border = NSBezierPath(rect: selectionRect)
+            border.lineWidth = 1
+            border.stroke()
+        }
     }
 }

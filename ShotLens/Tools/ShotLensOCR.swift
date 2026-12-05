@@ -9,7 +9,16 @@ import Darwin
 @main
 #endif
 struct ShotLensOCR {
+    private static let nonWhitespaceRegex = try? NSRegularExpression(pattern: #"\S+"#)
+    private static let iconPrefixPattern = #"^(?:(?:[•‹›≥&.,<>°/]+|LI|Ii|L|D|O)+)\s+"#
+    private static let iconPrefixRegex = try? NSRegularExpression(pattern: iconPrefixPattern)
+    private static let gpt4oRegex = try? NSRegularExpression(pattern: #"\bGPT-4[0O]\b"#, options: [.caseInsensitive])
+
     static func main() {
+        if CommandLine.arguments.contains("--server") {
+            runServerLoop()
+            exit(0)
+        }
         do {
             guard CommandLine.arguments.count >= 2 else {
                 throw OCRToolError.missingImagePath
@@ -33,20 +42,222 @@ struct ShotLensOCR {
         }
     }
 
+    private struct ServerRequest: Decodable {
+        let id: Int
+        let kind: String
+        let shmPath: String?
+        let width: Int?
+        let height: Int?
+        let bytesPerRow: Int?
+        let byteCount: Int?
+        let imagePath: String?
+        let allowEdgeText: Bool?
+        let fast: Bool?
+    }
+
+    private struct ServerResponse: Encodable {
+        let id: Int
+        let ok: Bool
+        let blocks: [OCRBlockDTO]?
+        let error: String?
+    }
+
+    @discardableResult
+    private static func writeServerLine(_ data: Data) -> Bool {
+        var line = data
+        line.append(0x0A)
+        return line.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var total = 0
+            while total < raw.count {
+                let n = Darwin.write(STDOUT_FILENO, base.advanced(by: total), raw.count - total)
+                if n > 0 {
+                    total += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    private static func runServerLoop() {
+        signal(SIGPIPE, SIG_IGN)
+        guard writeServerLine(Data(#"{"ready":true}"#.utf8)) else { return }
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        while let line = readLine(strippingNewline: true) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            var shouldContinue = true
+            autoreleasepool {
+                guard let requestData = trimmed.data(using: .utf8),
+                      let request = try? decoder.decode(ServerRequest.self, from: requestData) else {
+                    if let payload = try? encoder.encode(ServerResponse(id: -1, ok: false, blocks: nil, error: "invalid_request")) {
+                        shouldContinue = writeServerLine(payload)
+                    }
+                    return
+                }
+
+                if request.kind == "warmup" {
+                    runWarmupPass()
+                    if let payload = try? encoder.encode(ServerResponse(id: request.id, ok: true, blocks: [], error: nil)) {
+                        shouldContinue = writeServerLine(payload)
+                    }
+                    return
+                }
+
+                do {
+                    let allowEdgeText = request.allowEdgeText ?? true
+                    let fast = request.fast ?? true
+                    let blocks: [OCRBlockDTO]
+                    if let shmPath = request.shmPath,
+                       let width = request.width,
+                       let height = request.height,
+                       let bytesPerRow = request.bytesPerRow,
+                       let byteCount = request.byteCount {
+                        blocks = try recognizeTextFromSharedMemory(
+                            shmPath: shmPath,
+                            width: width,
+                            height: height,
+                            bytesPerRow: bytesPerRow,
+                            byteCount: byteCount,
+                            allowEdgeText: allowEdgeText,
+                            fast: fast
+                        )
+                    } else if let imagePath = request.imagePath {
+                        blocks = try recognizeText(
+                            in: URL(fileURLWithPath: imagePath),
+                            allowEdgeText: allowEdgeText,
+                            fast: fast
+                        )
+                    } else {
+                        throw OCRToolError.missingImagePath
+                    }
+                    if let payload = try? encoder.encode(ServerResponse(id: request.id, ok: true, blocks: blocks, error: nil)) {
+                        shouldContinue = writeServerLine(payload)
+                    }
+                } catch {
+                    if let payload = try? encoder.encode(ServerResponse(id: request.id, ok: false, blocks: nil, error: error.localizedDescription)) {
+                        shouldContinue = writeServerLine(payload)
+                    }
+                }
+            }
+            if !shouldContinue { break }
+        }
+    }
+
+    private static func runWarmupPass() {
+        let width = 64
+        let height = 32
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return }
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let image = context.makeImage() else { return }
+        _ = try? recognizeTextBlocks(in: image, sourceImage: image, rawBuffer: nil, allowEdgeText: true, fast: true)
+    }
+
+    private struct RawRGBABuffer {
+        let baseAddress: UnsafePointer<UInt8>
+        let width: Int
+        let height: Int
+        let bytesPerRow: Int
+    }
+
+    private static func recognizeTextFromSharedMemory(
+        shmPath: String,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        byteCount: Int,
+        allowEdgeText: Bool,
+        fast: Bool
+    ) throws -> [OCRBlockDTO] {
+        guard width > 0, height > 0, bytesPerRow >= width * 4, byteCount >= bytesPerRow * height else {
+            throw OCRToolError.unreadableImage
+        }
+        let fd = shmPath.withCString { Darwin.open($0, O_RDONLY) }
+        guard fd >= 0 else {
+            throw OCRToolError.unreadableImage
+        }
+        defer { close(fd) }
+
+        guard let mapped = mmap(nil, byteCount, PROT_READ, MAP_SHARED, fd, 0),
+              mapped != MAP_FAILED else {
+            throw OCRToolError.unreadableImage
+        }
+        defer { munmap(mapped, byteCount) }
+
+        let bytes = UnsafeRawBufferPointer(start: mapped, count: byteCount)
+        let data = Data(bytes: bytes.baseAddress!, count: byteCount)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let image = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            throw OCRToolError.unreadableImage
+        }
+
+        let rawPtr = mapped.assumingMemoryBound(to: UInt8.self)
+        let rawBuffer = RawRGBABuffer(baseAddress: rawPtr, width: width, height: height, bytesPerRow: bytesPerRow)
+        return try recognizeText(in: image, rawBuffer: rawBuffer, allowEdgeText: allowEdgeText, fast: fast)
+    }
+
     private static func recognizeText(in imageURL: URL, allowEdgeText: Bool, fast: Bool) throws -> [OCRBlockDTO] {
         guard let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw OCRToolError.unreadableImage
         }
+        return try recognizeText(in: image, rawBuffer: nil, allowEdgeText: allowEdgeText, fast: fast)
+    }
 
-        let originalBlocks = try recognizeTextBlocks(in: image, sourceImage: image, allowEdgeText: allowEdgeText, fast: fast)
+    private static func recognizeText(
+        in image: CGImage,
+        rawBuffer: RawRGBABuffer?,
+        allowEdgeText: Bool,
+        fast: Bool
+    ) throws -> [OCRBlockDTO] {
+        let originalBlocks = try recognizeTextBlocks(
+            in: image,
+            sourceImage: image,
+            rawBuffer: rawBuffer,
+            allowEdgeText: allowEdgeText,
+            fast: fast
+        )
         guard !fast && shouldRunEnhancedPass(primary: originalBlocks, image: image) else {
             return correctAlignedTextBounds(deduplicateSameText(removeAlignedIconPrefixes(originalBlocks)), image: image)
         }
         guard let enhanced = enhancedRecognitionImage(from: image) else {
             return correctAlignedTextBounds(deduplicateSameText(removeAlignedIconPrefixes(originalBlocks)), image: image)
         }
-        let enhancedBlocks = try recognizeTextBlocks(in: enhanced, sourceImage: image, allowEdgeText: allowEdgeText, fast: false)
+        let enhancedBlocks = try recognizeTextBlocks(
+            in: enhanced,
+            sourceImage: image,
+            rawBuffer: rawBuffer,
+            allowEdgeText: allowEdgeText,
+            fast: false
+        )
         return correctAlignedTextBounds(deduplicateSameText(removeAlignedIconPrefixes(mergeRecognitionPasses(primary: originalBlocks, supplemental: enhancedBlocks))), image: image)
     }
 
@@ -221,9 +432,13 @@ struct ShotLensOCR {
         }
     }
 
+    private static var cachedFastLanguages: [String]?
+    private static var cachedAccurateLanguages: [String]?
+
     private static func recognizeTextBlocks(
         in recognitionImage: CGImage,
         sourceImage: CGImage,
+        rawBuffer: RawRGBABuffer?,
         allowEdgeText: Bool,
         fast: Bool
     ) throws -> [OCRBlockDTO] {
@@ -232,7 +447,7 @@ struct ShotLensOCR {
         request.usesLanguageCorrection = !fast
         request.automaticallyDetectsLanguage = true
         request.minimumTextHeight = 0.004
-        request.recognitionLanguages = supportedRecognitionLanguages(for: request)
+        request.recognitionLanguages = supportedRecognitionLanguages(for: request, fast: fast)
         request.customWords = [
             "AI",
             "API",
@@ -267,20 +482,29 @@ struct ShotLensOCR {
                 from: candidate,
                 observation: observation,
                 image: sourceImage,
+                rawBuffer: rawBuffer,
                 imageSize: imageSize,
                 allowEdgeText: allowEdgeText
             )
         }
     }
 
-    private static func supportedRecognitionLanguages(for request: VNRecognizeTextRequest) -> [String] {
+    private static func supportedRecognitionLanguages(for request: VNRecognizeTextRequest, fast: Bool) -> [String] {
+        if fast, let cached = cachedFastLanguages { return cached }
+        if !fast, let cached = cachedAccurateLanguages { return cached }
         let supported = (try? request.supportedRecognitionLanguages()) ?? ["en-US", "zh-Hans"]
         let preferred = [
             "en-US", "zh-Hans", "zh-Hant", "ja-JP", "ko-KR",
             "fr-FR", "de-DE", "es-ES", "pt-BR", "ru-RU", "it-IT"
         ]
         let preferredSupported = preferred.filter(supported.contains)
-        return preferredSupported + supported.filter { !preferredSupported.contains($0) }
+        let result = preferredSupported + supported.filter { !preferredSupported.contains($0) }
+        if fast {
+            cachedFastLanguages = result
+        } else {
+            cachedAccurateLanguages = result
+        }
+        return result
     }
 
     private static func bestCandidate(from observation: VNRecognizedTextObservation) -> VNRecognizedText? {
@@ -299,16 +523,18 @@ struct ShotLensOCR {
         from candidate: VNRecognizedText,
         observation: VNRecognizedTextObservation,
         image: CGImage,
+        rawBuffer: RawRGBABuffer?,
         imageSize: CGSize,
         allowEdgeText: Bool
     ) -> OCRBlockDTO? {
         let rawText = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        let text = rawText
-            .replacingOccurrences(
-                of: #"\bGPT-4[0O]\b"#,
-                with: "GPT-4o",
-                options: [.regularExpression, .caseInsensitive]
-            )
+        let text: String
+        if let gpt4oRegex {
+            let fullRange = NSRange(location: 0, length: (rawText as NSString).length)
+            text = gpt4oRegex.stringByReplacingMatches(in: rawText, range: fullRange, withTemplate: "GPT-4o")
+        } else {
+            text = rawText
+        }
         guard text.hasMeaningfulOCRContent else { return nil }
 
         let lineBoundingBox = observation.boundingBox
@@ -327,8 +553,7 @@ struct ShotLensOCR {
         if rawRange.location != NSNotFound {
             // Treat each non-whitespace token as a unit, so identifiers such as
             // URLs and hyphenated words cannot be accidentally selected in pieces.
-            let regex = try? NSRegularExpression(pattern: #"\S+"#)
-            for match in regex?.matches(in: rawText, range: NSRange(location: 0, length: (rawText as NSString).length)) ?? [] {
+            for match in nonWhitespaceRegex?.matches(in: rawText, range: NSRange(location: 0, length: (rawText as NSString).length)) ?? [] {
                 guard let tokenRange = Range(match.range, in: rawText) else { continue }
                 let token = String(rawText[tokenRange])
                 let hasEastAsianScript = token.unicodeScalars.contains {
@@ -386,6 +611,7 @@ struct ShotLensOCR {
             detectedLanguage: text.containsHanCharacter ? "mixed" : (text.containsLatinLetter ? "en" : "und"),
             visualStyle: estimateVisualStyle(
                 in: image,
+                rawBuffer: rawBuffer,
                 boundingBox: lineBoundingBox,
                 confidence: candidate.confidence
             ),
@@ -453,6 +679,7 @@ struct ShotLensOCR {
 
     private static func estimateVisualStyle(
         in image: CGImage,
+        rawBuffer: RawRGBABuffer?,
         boundingBox: CGRect,
         confidence: Float
     ) -> OCRStyleDTO {
@@ -460,35 +687,61 @@ struct ShotLensOCR {
         let sampleRect = boundingBox.integral.intersection(imageRect)
         guard !sampleRect.isNull,
               sampleRect.width >= 1,
-              sampleRect.height >= 1,
-              let crop = image.cropping(to: sampleRect) else {
+              sampleRect.height >= 1 else {
             return OCRStyleDTO(confidence: confidence, estimatedFontSize: max(1, boundingBox.height))
         }
 
         let sampleWidth = min(72, max(1, Int(sampleRect.width.rounded(.up))))
         let sampleHeight = min(48, max(1, Int(sampleRect.height.rounded(.up))))
         var pixels = [UInt8](repeating: 0, count: sampleWidth * sampleHeight * 4)
-        let drewImage = pixels.withUnsafeMutableBytes { buffer -> Bool in
-            guard let baseAddress = buffer.baseAddress,
-                  let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-                  let context = CGContext(
-                    data: baseAddress,
-                    width: sampleWidth,
-                    height: sampleHeight,
-                    bitsPerComponent: 8,
-                    bytesPerRow: sampleWidth * 4,
-                    space: colorSpace,
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                  ) else {
-                return false
-            }
-            context.interpolationQuality = .low
-            context.draw(crop, in: CGRect(x: 0, y: 0, width: sampleWidth, height: sampleHeight))
-            return true
-        }
 
-        guard drewImage else {
-            return OCRStyleDTO(confidence: confidence, estimatedFontSize: max(1, boundingBox.height))
+        if let rawBuffer,
+           Int(sampleRect.maxX) <= rawBuffer.width,
+           Int(sampleRect.maxY) <= rawBuffer.height {
+            let originX = Int(sampleRect.minX)
+            let originY = Int(sampleRect.minY)
+            let rectW = Int(sampleRect.width)
+            let rectH = Int(sampleRect.height)
+            let src = rawBuffer.baseAddress
+            let bpr = rawBuffer.bytesPerRow
+            for sy in 0..<sampleHeight {
+                let py = originY + (sy * rectH) / sampleHeight
+                let rowOffset = py * bpr
+                for sx in 0..<sampleWidth {
+                    let px = originX + (sx * rectW) / sampleWidth
+                    let srcIdx = rowOffset + px * 4
+                    let dstIdx = (sy * sampleWidth + sx) * 4
+                    pixels[dstIdx] = src[srcIdx]
+                    pixels[dstIdx + 1] = src[srcIdx + 1]
+                    pixels[dstIdx + 2] = src[srcIdx + 2]
+                    pixels[dstIdx + 3] = src[srcIdx + 3]
+                }
+            }
+        } else {
+            guard let crop = image.cropping(to: sampleRect) else {
+                return OCRStyleDTO(confidence: confidence, estimatedFontSize: max(1, boundingBox.height))
+            }
+            let drewImage = pixels.withUnsafeMutableBytes { buffer -> Bool in
+                guard let baseAddress = buffer.baseAddress,
+                      let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                      let context = CGContext(
+                        data: baseAddress,
+                        width: sampleWidth,
+                        height: sampleHeight,
+                        bitsPerComponent: 8,
+                        bytesPerRow: sampleWidth * 4,
+                        space: colorSpace,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                      ) else {
+                    return false
+                }
+                context.interpolationQuality = .low
+                context.draw(crop, in: CGRect(x: 0, y: 0, width: sampleWidth, height: sampleHeight))
+                return true
+            }
+            guard drewImage else {
+                return OCRStyleDTO(confidence: confidence, estimatedFontSize: max(1, boundingBox.height))
+            }
         }
 
         var borderLuminance: [CGFloat] = []
