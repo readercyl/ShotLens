@@ -899,7 +899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         run: ShotLensRunContext,
         existingTranslations: [String?]?
     ) {
-        // 重新翻译：复用现有 OCR 和语义分组，若配置了云端 API 则直接请求大模型获取新鲜精译。
+        // 重新翻译：复用现有 OCR 和语义分组，仅重新调用翻译 API（若已配置云端 API 则直接走云端精译）。
         let retry = { [weak self, weak overlay] in
             guard let self else { return }
             self.startRecognizedTranslationAttempt(
@@ -1099,10 +1099,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             try Task.checkCancellation()
         } catch {
-            finishTranslationAttempt(attemptID)
             if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
             let kind = translationFailureKind(for: error)
             let presentation = PipelineFailurePresentation.make(kind: kind)
+            // 云端因限流、超时、断网或返回异常彻底失败时（排除配置/鉴权/模型不存在等需要进设置页修复的错误，
+            // 且尊重用户关闭离线加速或主动点击「重新翻译」走云端的意图），若本机已安装系统离线语言包，
+            // 自动以零成本端侧离线翻译兜底，避免用户看到整张空白报错。
+            let canTryOfflineFallback = !preferCloudOnly
+                && presentation.recovery != .openSettings
+                && AppleTranslationEngine.isOfflineAccelerationEnabled
+                && AppleTranslationEngine.isPlatformSupported
+                && AppleTranslationEngine.shared.hasAnyInstalledPackCached
+            if canTryOfflineFallback,
+               let fallbackResult = await AppleTranslationEngine.shared.translateAvailable(
+                   pendingTexts,
+                   to: targetLang,
+                   onProgress: nil
+               ),
+               fallbackResult.completedCount > 0,
+               !Task.isCancelled {
+                for (offset, index) in pendingIndexes.enumerated() where offset < fallbackResult.translations.count {
+                    if let value = fallbackResult.translations[offset] {
+                        mergedTranslations[index] = value
+                    }
+                }
+                let recoveredCount = fallbackResult.completedCount
+                let completedCount = mergedTranslations.compactMap { $0 }.count
+                if let fallbackBlocks = contentPlan.applyingAvailable(mergedTranslations),
+                   !fallbackBlocks.isEmpty {
+                    finishTranslationAttempt(attemptID)
+                    let isPartial = completedCount < texts.count
+                    configureTranslationRetry(
+                        contentPlan: contentPlan,
+                        contextTexts: contextTexts,
+                        overlay: overlay,
+                        settings: settings,
+                        run: run,
+                        existingTranslations: isPartial ? mergedTranslations : nil
+                    )
+                    let renderDuration = overlay?.setTranslatedBlocks(
+                        fallbackBlocks,
+                        completedCount: completedCount,
+                        totalCount: texts.count
+                    ) ?? 0
+                    if isPartial {
+                        overlay?.setFailure(
+                            PipelineFailurePresentation.make(
+                                kind: .partialTranslation,
+                                completedCount: completedCount,
+                                totalCount: texts.count
+                            ),
+                            keepsCurrentTranslation: true
+                        )
+                    }
+                    ShotLensLogger.event(
+                        "translation_completed",
+                        stage: "translation",
+                        outcome: isPartial ? "partial" : "success",
+                        fields: [
+                            "provider": "Apple 离线兜底",
+                            "translation_engine": "apple_fallback",
+                            "recovered_count": String(recoveredCount),
+                            "completed_count": String(completedCount),
+                            "total_count": String(texts.count),
+                            "duration_ms": String(max(0, Int((ProcessInfo.processInfo.systemUptime - translationStartedAt) * 1_000))),
+                            "total_duration_ms": String(run.elapsedMilliseconds()),
+                            "render_mode": isPartial ? "partial" : "complete",
+                            "overflow_count": "0",
+                            "render_duration_ms": String(renderDuration)
+                        ]
+                    )
+                    return
+                }
+            }
+            if Task.isCancelled {
+                finishTranslationAttempt(attemptID)
+                return
+            }
+            finishTranslationAttempt(attemptID)
             ShotLensLogger.event("translation_failed", level: .error, stage: "translation", outcome: "failed", error: error)
             if presentation.recovery == .openSettings {
                 overlay?.onRetry = { [weak self, weak overlay] in
@@ -1120,6 +1194,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         for (offset, index) in pendingIndexes.enumerated() where offset < translationResult.translations.count {
             if let value = translationResult.translations[offset] { mergedTranslations[index] = value }
+        }
+        // 若云端返回部分缺项且用户未禁用离线加速/未指定纯云端重译，且本机已安装系统离线语言包，用端侧离线翻译补齐剩余缺口。
+        let remainingMissingIndexes = texts.indices.filter { mergedTranslations[$0] == nil }
+        if !remainingMissingIndexes.isEmpty,
+           !preferCloudOnly,
+           AppleTranslationEngine.isOfflineAccelerationEnabled,
+           AppleTranslationEngine.isPlatformSupported,
+           AppleTranslationEngine.shared.hasAnyInstalledPackCached,
+           let partialFallback = await AppleTranslationEngine.shared.translateAvailable(
+               remainingMissingIndexes.map { texts[$0] },
+               to: targetLang,
+               onProgress: nil
+           ),
+           partialFallback.completedCount > 0,
+           !Task.isCancelled {
+            for (offset, index) in remainingMissingIndexes.enumerated() where offset < partialFallback.translations.count {
+                if let value = partialFallback.translations[offset] {
+                    mergedTranslations[index] = value
+                }
+            }
+            ShotLensLogger.event(
+                "translation_offline_fallback_completed",
+                stage: "translation",
+                outcome: "success",
+                fields: [
+                    "recovered_count": String(partialFallback.completedCount),
+                    "total_count": String(remainingMissingIndexes.count)
+                ]
+            )
+        }
+        if Task.isCancelled {
+            finishTranslationAttempt(attemptID)
+            return
         }
         let completedCount = mergedTranslations.compactMap { $0 }.count
         guard let translatedBlocks = contentPlan.applyingAvailable(mergedTranslations),

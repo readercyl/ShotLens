@@ -20,6 +20,8 @@ struct TranslationContentPlannerSmoke {
         try assertColumnsStayIndependent()
         try assertSentenceContinuationMergesWithoutAbsorbingNearbyLegend()
         try assertNearbyBadgeStaysIndependent()
+        try assertWrappedProseWithDigitLineStartMergesIntoOneParagraph()
+        try assertHeadingsMetricsAndNumberedListsStaySeparate()
         print("Translation content planner smoke test passed.")
     }
 
@@ -234,6 +236,43 @@ struct TranslationContentPlannerSmoke {
         ])
         guard grouped.map(\.text) == ["Intelligence", "Updated", "GDPval- AA v2"] else {
             throw TestFailure("Nearby badges or continued identifiers were grouped incorrectly: \(grouped.map(\.text))")
+        }
+    }
+
+    private static func assertWrappedProseWithDigitLineStartMergesIntoOneParagraph() throws {
+        // 复现真实长文：第一行以词尾结束，第二行以数字 2000. 开头，行距约 0.65x 字高；
+        // 第三行短尾句 ahead of time. 紧随其后；第二段与第一段之间有明显段间距。
+        let grouped = SemanticTextGrouper.merge([
+            block("Short Heading", x: 30, y: 10, width: 190, height: 26),
+            block("You probably remember Y2K. The world worried computers would fail when the clock hit", x: 30, y: 54, width: 880, height: 26),
+            block("2000. Then midnight came and almost nothing happened, because engineers did the work", x: 30, y: 97, width: 870, height: 26),
+            block("ahead of time.", x: 30, y: 140, width: 150, height: 26),
+            block("Encryption has had an analogous version since the mid-1990s: Y2Q, the date at which", x: 30, y: 212, width: 880, height: 26),
+            block("quantum computers are able to break the asymmetric encryption.", x: 30, y: 255, width: 650, height: 26)
+        ])
+        guard grouped.map(\.text) == [
+            "Short Heading",
+            "You probably remember Y2K. The world worried computers would fail when the clock hit 2000. Then midnight came and almost nothing happened, because engineers did the work ahead of time.",
+            "Encryption has had an analogous version since the mid-1990s: Y2Q, the date at which quantum computers are able to break the asymmetric encryption."
+        ] else {
+            throw TestFailure("Wrapped prose paragraph with digit line start was not grouped cleanly: \(grouped.map(\.text))")
+        }
+    }
+
+    private static func assertHeadingsMetricsAndNumberedListsStaySeparate() throws {
+        let grouped = SemanticTextGrouper.merge([
+            block("Monthly Active Users", x: 30, y: 10, width: 280, height: 34),
+            block("1,234 active", x: 30, y: 56, width: 160, height: 22),
+            block("1. Install all required build dependencies first", x: 30, y: 120, width: 520, height: 24),
+            block("2. Run the automated verification test suite now", x: 30, y: 158, width: 530, height: 24)
+        ])
+        guard grouped.map(\.text) == [
+            "Monthly Active Users",
+            "1,234 active",
+            "1. Install all required build dependencies first",
+            "2. Run the automated verification test suite now"
+        ] else {
+            throw TestFailure("Headings, metrics, or numbered list items must not merge together: \(grouped.map(\.text))")
         }
     }
 

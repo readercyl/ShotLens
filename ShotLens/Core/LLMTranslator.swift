@@ -51,6 +51,63 @@ private enum LLMStreamingSupportCache {
         unsupportedHosts.insert(host)
         lock.unlock()
     }
+
+    static func reset() {
+        lock.lock()
+        unsupportedHosts.removeAll()
+        lock.unlock()
+    }
+}
+
+/// 轻量限流冷却器：同一域名一旦命中 HTTP 429，短时间内自动从 2 路并发降为串行，
+/// 并记录服务端 `Retry-After` 建议等待时长，避免继续撞墙放大限流失败。
+private enum LLMRateLimitTracker {
+    private static let lock = NSLock()
+    private static var cooldownUntilByHost: [String: TimeInterval] = [:]
+    private static var retryAfterByHost: [String: TimeInterval] = [:]
+    private static let cooldownDurationSeconds: TimeInterval = 60
+
+    static func recordRateLimit(host: String, retryAfter: TimeInterval?) {
+        guard !host.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        cooldownUntilByHost[host] = max(cooldownUntilByHost[host] ?? 0, now + cooldownDurationSeconds)
+        if let retryAfter, retryAfter > 0 {
+            retryAfterByHost[host] = min(max(retryAfter, 0.15), 2.5)
+        }
+        lock.unlock()
+    }
+
+    static func shouldAvoidConcurrency(host: String) -> Bool {
+        guard !host.isEmpty else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        defer { lock.unlock() }
+        guard let until = cooldownUntilByHost[host] else { return false }
+        if now >= until {
+            cooldownUntilByHost.removeValue(forKey: host)
+            retryAfterByHost.removeValue(forKey: host)
+            return false
+        }
+        return true
+    }
+
+    static func consumeSuggestedRetryDelay(host: String, fallback: TimeInterval) -> TimeInterval {
+        guard !host.isEmpty else { return fallback }
+        lock.lock()
+        defer { lock.unlock() }
+        if let suggested = retryAfterByHost.removeValue(forKey: host) {
+            return min(max(suggested, 0.15), 2.5)
+        }
+        return fallback
+    }
+
+    static func reset() {
+        lock.lock()
+        cooldownUntilByHost.removeAll()
+        retryAfterByHost.removeAll()
+        lock.unlock()
+    }
 }
 
 struct LLMTranslator: TranslationProvider {
@@ -64,6 +121,16 @@ struct LLMTranslator: TranslationProvider {
     /// 单条语义块过长时，模型往往会在输出末尾截断或漏掉编号。
     /// 在 API 请求边界拆分，回到同一原文项后再合并，避免把长段落当成一个不可控请求。
     private let maxTranslationChunkCharacters = 3_200
+    private let maxIsolatedSingleItemFallbacks = 4
+
+    static func resetRuntimeCachesForTesting() {
+        LLMStreamingSupportCache.reset()
+        LLMRateLimitTracker.reset()
+    }
+
+    private var normalizedEndpointHost: String {
+        settings.chatCompletionsURL?.host?.lowercased() ?? ""
+    }
     func translate(_ texts: [String], from sourceLanguage: String, to targetLanguage: String) async throws -> [String] {
         let result = try await translateAvailable(
             texts,
@@ -95,6 +162,7 @@ struct LLMTranslator: TranslationProvider {
         var segmentTranslations = [String?](repeating: nil, count: segments.count)
         var primaryFailures: [SendableFailure] = []
         var nonRecoverableSegmentIndexes = Set<Int>()
+        var primaryHadTruncation = false
         let primaryBatches = makePrimaryBatchWork(from: segments)
         let accumulator = onProgress != nil
             ? StreamingBatchAccumulator(
@@ -140,6 +208,9 @@ struct LLMTranslator: TranslationProvider {
                 }
 
                 while let outcome = try await group.next() {
+                    if outcome.wasTruncated {
+                        primaryHadTruncation = true
+                    }
                     if let failure = outcome.failure {
                         primaryFailures.append(failure)
                         if !isRecoverableBatchFailure(failure.underlying) {
@@ -180,6 +251,9 @@ struct LLMTranslator: TranslationProvider {
                         { @Sendable slots in await reporter(work.segmentRange, slots, false) }
                     }
                 )
+                if outcome.wasTruncated {
+                    primaryHadTruncation = true
+                }
                 if let failure = outcome.failure {
                     primaryFailures.append(failure)
                     if !isRecoverableBatchFailure(failure.underlying) {
@@ -195,33 +269,57 @@ struct LLMTranslator: TranslationProvider {
             }
         }
 
-        // 模型偶尔会漏掉编号项。把缺项重新组成受控小批次，避免大选区
-        // 一次格式异常后扇出成几十个串行请求。
-        if segmentTranslations.allSatisfy({ $0 == nil }), let failure = primaryFailures.first {
-            throw failure.underlying
+        // 仅在全部主批次都失败且遇到不可恢复错误（如鉴权/端点错误）时立即抛错；
+        // 遇到 429 限流、5xx 或网络瞬断时允许进入退避恢复，而不是直接把整单判死刑。
+        if segmentTranslations.allSatisfy({ $0 == nil }),
+           let fatalFailure = primaryFailures.first(where: { !isRecoverableBatchFailure($0.underlying) }) {
+            throw fatalFailure.underlying
         }
+
         let missingSegmentIndexes = segmentTranslations.indices.filter {
             segmentTranslations[$0] == nil && !nonRecoverableSegmentIndexes.contains($0)
         }
+        var alreadyTriedIndividually = Set<Int>()
+        var lastRecoveryError: Error?
+
+        if !missingSegmentIndexes.isEmpty,
+           primaryFailures.contains(where: { isRecoverableBatchFailure($0.underlying) }) {
+            let delay = LLMRateLimitTracker.consumeSuggestedRetryDelay(
+                host: normalizedEndpointHost,
+                fallback: 0.25
+            )
+            try await sleepBackoff(seconds: delay)
+        }
+
+        // 阶段 1 恢复：把主批次漏项或瞬时失败项合并成受控顺序小批重试。
+        // 若主批次因 max_tokens 截断，主动把恢复批大小减半，避免再次截断。
+        let stage1BatchSizeLimit = primaryHadTruncation && missingSegmentIndexes.count > 1
+            ? max(1, min(maxBatchItemCount / 2, (missingSegmentIndexes.count + 1) / 2))
+            : maxBatchItemCount
         var missingCursor = 0
         for retryBatch in makeBatches(
-            from: missingSegmentIndexes.map { segments[$0].text }
+            from: missingSegmentIndexes.map { segments[$0].text },
+            itemLimit: stage1BatchSizeLimit
         ) {
             let retryEnd = missingCursor + retryBatch.count
             let retryIndexes = Array(missingSegmentIndexes[missingCursor..<retryEnd])
             let retryTexts = retryIndexes.map { segments[$0].text }
+            let isSingleItem = retryIndexes.count == 1
+            if isSingleItem {
+                alreadyTriedIndividually.formUnion(retryIndexes)
+            }
             ShotLensLogger.event(
                 "translation_recovery_batch_started",
                 stage: "translation",
                 fields: ["total_count": String(retryTexts.count)]
             )
             do {
-                let retry = try await translateBatchAvailable(
+                let retry = try await translateRecoveryBatchWithTransientBackoff(
                     retryTexts,
                     context: context,
                     from: sourceLanguage,
                     to: targetLanguage,
-                    isRecoveryAttempt: true
+                    isIsolatedSingleItemRecovery: isSingleItem
                 )
                 guard retry.count == retryIndexes.count else {
                     throw TranslationError.llmResponseCountMismatch(
@@ -230,7 +328,9 @@ struct LLMTranslator: TranslationProvider {
                     )
                 }
                 for (offset, segmentIndex) in retryIndexes.enumerated() {
-                    segmentTranslations[segmentIndex] = retry[offset]
+                    if let translated = retry[offset] {
+                        segmentTranslations[segmentIndex] = translated
+                    }
                 }
                 let partial = assembleResult(
                     base: result,
@@ -243,7 +343,15 @@ struct LLMTranslator: TranslationProvider {
                     await onProgress?(partial)
                 }
             } catch {
-                if segmentTranslations.allSatisfy({ $0 == nil }) {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    throw error
+                }
+                lastRecoveryError = error
+                // 阶段 2 单条纯文本兜底仅面向“格式/校验/漏项”问题，绝不对 429/5xx/超时/断网等传输错误继续扇出请求。
+                if !isFormatOrValidationError(error) {
+                    nonRecoverableSegmentIndexes.formUnion(retryIndexes)
+                }
+                if segmentTranslations.allSatisfy({ $0 == nil }) && segments.count == 1 {
                     throw error
                 }
                 ShotLensLogger.event(
@@ -255,6 +363,121 @@ struct LLMTranslator: TranslationProvider {
                 )
             }
             missingCursor = retryEnd
+        }
+
+        // 阶段 2 恢复（仅多条请求）：阶段 1 仍有少量顽固缺项（常见于模型合并行或格式漂移）时，
+        // 拆成逐条独立无编号纯文本翻译，彻底消除跨行错位与编号协议失败。
+        if segments.count > 1 {
+            let stubbornIndexes = segmentTranslations.indices.filter {
+                segmentTranslations[$0] == nil
+                    && !nonRecoverableSegmentIndexes.contains($0)
+                    && !alreadyTriedIndividually.contains($0)
+            }
+            if !stubbornIndexes.isEmpty, stubbornIndexes.count <= maxIsolatedSingleItemFallbacks {
+                let runConcurrently = stubbornIndexes.count > 1
+                    && !LLMRateLimitTracker.shouldAvoidConcurrency(host: normalizedEndpointHost)
+                ShotLensLogger.event(
+                    "translation_recovery_batch_started",
+                    stage: "translation",
+                    fields: [
+                        "total_count": String(stubbornIndexes.count),
+                        "recovery": "isolated_single_item"
+                    ]
+                )
+                if runConcurrently {
+                    await withTaskGroup(of: (Int, String?, Error?).self) { group in
+                        var nextCursor = 0
+                        let initial = min(2, stubbornIndexes.count)
+                        for _ in 0..<initial {
+                            let idx = stubbornIndexes[nextCursor]
+                            nextCursor += 1
+                            let text = segments[idx].text
+                            group.addTask {
+                                do {
+                                    let slots = try await translateRecoveryBatchWithTransientBackoff(
+                                        [text],
+                                        context: context,
+                                        from: sourceLanguage,
+                                        to: targetLanguage,
+                                        isIsolatedSingleItemRecovery: true
+                                    )
+                                    return (idx, slots.first ?? nil, nil)
+                                } catch {
+                                    return (idx, nil, error)
+                                }
+                            }
+                        }
+                        var stopScheduling = false
+                        while let (idx, value, err) = await group.next() {
+                            if let value {
+                                segmentTranslations[idx] = value
+                            } else if let err {
+                                lastRecoveryError = err
+                                if err is CancellationError
+                                    || (err as? URLError)?.code == .cancelled
+                                    || (!isFormatOrValidationError(err) && !isRecoverableBatchFailure(err)) {
+                                    stopScheduling = true
+                                }
+                            }
+                            if Task.isCancelled || stopScheduling {
+                                group.cancelAll()
+                                continue
+                            }
+                            if LLMRateLimitTracker.shouldAvoidConcurrency(host: normalizedEndpointHost) {
+                                stopScheduling = true
+                                continue
+                            }
+                            if nextCursor < stubbornIndexes.count {
+                                let nextIdx = stubbornIndexes[nextCursor]
+                                nextCursor += 1
+                                let text = segments[nextIdx].text
+                                group.addTask {
+                                    do {
+                                        let slots = try await translateRecoveryBatchWithTransientBackoff(
+                                            [text],
+                                            context: context,
+                                            from: sourceLanguage,
+                                            to: targetLanguage,
+                                            isIsolatedSingleItemRecovery: true
+                                        )
+                                        return (nextIdx, slots.first ?? nil, nil)
+                                    } catch {
+                                        return (nextIdx, nil, error)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for idx in stubbornIndexes {
+                        if Task.isCancelled { break }
+                        do {
+                            let slots = try await translateRecoveryBatchWithTransientBackoff(
+                                [segments[idx].text],
+                                context: context,
+                                from: sourceLanguage,
+                                to: targetLanguage,
+                                isIsolatedSingleItemRecovery: true
+                            )
+                            if let value = slots.first ?? nil {
+                                segmentTranslations[idx] = value
+                            }
+                        } catch {
+                            lastRecoveryError = error
+                            if error is CancellationError
+                                || (error as? URLError)?.code == .cancelled
+                                || (!isFormatOrValidationError(error) && !isRecoverableBatchFailure(error)) {
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if segmentTranslations.allSatisfy({ $0 == nil }),
+           let failure = lastRecoveryError ?? primaryFailures.first?.underlying {
+            throw failure
         }
 
         let available = assembleResult(
@@ -386,6 +609,17 @@ struct LLMTranslator: TranslationProvider {
         let segmentRange: Range<Int>
         let translations: [String?]
         let failure: SendableFailure?
+        let wasTruncated: Bool
+    }
+
+    private struct BatchSlotResult: Sendable {
+        let slots: [String?]
+        let wasTruncated: Bool
+    }
+
+    private struct LLMResponsePayload: Sendable {
+        let content: String
+        let finishReason: String?
     }
 
     private struct SendableFailure: @unchecked Sendable {
@@ -406,6 +640,7 @@ struct LLMTranslator: TranslationProvider {
     private func makePrimaryBatchWork(from segments: [TranslationSegment]) -> [TranslationBatchWork] {
         let batches = makeBatchWork(from: segments)
         guard batches.count == 1,
+              !LLMRateLimitTracker.shouldAvoidConcurrency(host: normalizedEndpointHost),
               Set(segments.map(\.sourceIndex)).count >= concurrentBatchMinimumSourceCount,
               batches[0].texts.count > 1 else {
             return batches
@@ -431,7 +666,9 @@ struct LLMTranslator: TranslationProvider {
         _ batches: [TranslationBatchWork],
         segments: [TranslationSegment]
     ) -> Bool {
-        batches.count > 1 && Set(segments.map(\.sourceIndex)).count >= concurrentBatchMinimumSourceCount
+        batches.count > 1
+            && !LLMRateLimitTracker.shouldAvoidConcurrency(host: normalizedEndpointHost)
+            && Set(segments.map(\.sourceIndex)).count >= concurrentBatchMinimumSourceCount
     }
 
     private func translatePrimaryBatch(
@@ -443,15 +680,19 @@ struct LLMTranslator: TranslationProvider {
     ) async throws -> TranslationBatchOutcome {
         let translations: [String?]
         let failure: SendableFailure?
+        var wasTruncated = false
         do {
-            translations = try await translateBatchAvailable(
+            let batchResult = try await translateBatchAvailableDetailed(
                 work.texts,
                 context: context,
                 from: sourceLanguage,
                 to: targetLanguage,
                 isRecoveryAttempt: false,
+                isIsolatedSingleItemRecovery: false,
                 onPartialSlots: onPartialSlots
             )
+            translations = batchResult.slots
+            wasTruncated = batchResult.wasTruncated
             failure = nil
         } catch let error as TranslationError {
             // 格式失败和瞬时服务错误都先保留缺项槽位；大选区会在两路并发
@@ -472,8 +713,61 @@ struct LLMTranslator: TranslationProvider {
         return TranslationBatchOutcome(
             segmentRange: work.segmentRange,
             translations: translations,
-            failure: failure
+            failure: failure,
+            wasTruncated: wasTruncated
         )
+    }
+
+    private func translateRecoveryBatchWithTransientBackoff(
+        _ texts: [String],
+        context: [String],
+        from sourceLanguage: String,
+        to targetLanguage: String,
+        isIsolatedSingleItemRecovery: Bool
+    ) async throws -> [String?] {
+        do {
+            return try await translateBatchAvailable(
+                texts,
+                context: context,
+                from: sourceLanguage,
+                to: targetLanguage,
+                isRecoveryAttempt: true,
+                isIsolatedSingleItemRecovery: isIsolatedSingleItemRecovery
+            )
+        } catch {
+            guard isRecoverableBatchFailure(error) else {
+                throw error
+            }
+            let delay = LLMRateLimitTracker.consumeSuggestedRetryDelay(
+                host: normalizedEndpointHost,
+                fallback: 0.75
+            )
+            try await sleepBackoff(seconds: delay)
+            return try await translateBatchAvailable(
+                texts,
+                context: context,
+                from: sourceLanguage,
+                to: targetLanguage,
+                isRecoveryAttempt: true,
+                isIsolatedSingleItemRecovery: isIsolatedSingleItemRecovery
+            )
+        }
+    }
+
+    private func sleepBackoff(seconds: TimeInterval) async throws {
+        guard seconds > 0 else { return }
+        let clamped = min(max(seconds, 0.05), 2.5)
+        try await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+    }
+
+    private func isFormatOrValidationError(_ error: Error) -> Bool {
+        guard let translationError = error as? TranslationError else { return false }
+        switch translationError {
+        case .invalidLLMResponse, .llmResponseCountMismatch:
+            return true
+        default:
+            return false
+        }
     }
 
     private func isRecoverableBatchFailure(_ error: Error) -> Bool {
@@ -482,12 +776,11 @@ struct LLMTranslator: TranslationProvider {
             return statusCode == 408 || statusCode == 429 || statusCode >= 500
         }
         if let urlError = error as? URLError {
+            // 断网（.notConnectedToInternet）和 DNS 不可达不做退避重试，以便立即进入离线兜底或提示用户。
             return [
                 .timedOut,
                 .networkConnectionLost,
-                .notConnectedToInternet,
-                .cannotConnectToHost,
-                .dnsLookupFailed
+                .cannotConnectToHost
             ].contains(urlError.code)
         }
         return false
@@ -601,8 +894,30 @@ struct LLMTranslator: TranslationProvider {
         from sourceLanguage: String,
         to targetLanguage: String,
         isRecoveryAttempt: Bool = false,
+        isIsolatedSingleItemRecovery: Bool = false,
         onPartialSlots: (@Sendable ([String?]) async -> Void)? = nil
     ) async throws -> [String?] {
+        let result = try await translateBatchAvailableDetailed(
+            texts,
+            context: context,
+            from: sourceLanguage,
+            to: targetLanguage,
+            isRecoveryAttempt: isRecoveryAttempt,
+            isIsolatedSingleItemRecovery: isIsolatedSingleItemRecovery,
+            onPartialSlots: onPartialSlots
+        )
+        return result.slots
+    }
+
+    private func translateBatchAvailableDetailed(
+        _ texts: [String],
+        context: [String],
+        from sourceLanguage: String,
+        to targetLanguage: String,
+        isRecoveryAttempt: Bool = false,
+        isIsolatedSingleItemRecovery: Bool = false,
+        onPartialSlots: (@Sendable ([String?]) async -> Void)? = nil
+    ) async throws -> BatchSlotResult {
         guard settings.isLLMConfigured else {
             throw TranslationError.llmNotConfigured
         }
@@ -612,15 +927,20 @@ struct LLMTranslator: TranslationProvider {
         let streamParser = enableStreaming
             ? StreamLineSlotTracker(expectedCount: texts.count, sources: texts, translator: self)
             : nil
-        let content = try await requestAssistantContent(
+        let payload = try await requestAssistantPayload(
             systemPrompt: primarySystemPrompt(
                 sourceLanguage: sourceLanguage,
                 targetLanguage: targetLanguage,
                 isRecoveryAttempt: isRecoveryAttempt,
+                isIsolatedSingleItemRecovery: isIsolatedSingleItemRecovery,
                 requestShape: requestShape,
                 recordCount: texts.count
             ),
-            userPayload: makeUserPayload(texts: texts, context: context),
+            userPayload: makeUserPayload(
+                texts: texts,
+                context: context,
+                omitIndexPrefix: isIsolatedSingleItemRecovery && texts.count == 1
+            ),
             timeoutInterval: requestTimeout(for: texts, isRecoveryAttempt: isRecoveryAttempt),
             preferStreaming: enableStreaming,
             onCompletedLine: streamParser.flatMap { tracker in
@@ -633,24 +953,113 @@ struct LLMTranslator: TranslationProvider {
                 }
             }
         )
+        let content = payload.content
+        let wasTruncated = payload.finishReason?.lowercased() == "length"
+        if wasTruncated {
+            ShotLensLogger.event(
+                "translation_output_truncated",
+                level: .warning,
+                stage: "translation",
+                outcome: "truncated",
+                fields: [
+                    "finish_reason": "length",
+                    "total_count": String(texts.count)
+                ]
+            )
+        }
+        func emptyOrThrowOnTruncation() throws -> BatchSlotResult {
+            // 主批次因 finish_reason=length 截断导致 0 条可用时，必须把 wasTruncated=true 传回上层，
+            // 让阶段 1 恢复自动把批次对半拆小，而不是静默丢掉截断标志。
+            if wasTruncated && !isRecoveryAttempt && texts.count > 1 {
+                return BatchSlotResult(slots: [String?](repeating: nil, count: texts.count), wasTruncated: true)
+            }
+            throw TranslationError.invalidLLMResponse
+        }
+
+        if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return try emptyOrThrowOnTruncation()
+        }
+        guard !looksLikeModelArtifact(content) else {
+            ShotLensLogger.event(
+                "translation_response_parse_failed",
+                level: .warning,
+                stage: "translation",
+                outcome: "invalid_response",
+                fields: ["validation_reason": "artifact"]
+            )
+            return try emptyOrThrowOnTruncation()
+        }
+
+        let allowSoftSingleFallback = isIsolatedSingleItemRecovery && texts.count == 1
+
+        // 孤立单条纯文本恢复：明确无编号输入。若模型仍包成 JSON 对象/数组则先解 JSON，
+        // 其余情况直接按纯文本解析（仅剥离偶发自带的 `0\t`），避免 "0.5 秒"、"1. 第一步"、"[1] 参考" 被编号正则误剥。
+        if allowSoftSingleFallback {
+            let stripped = content.strippingCodeFence.trimmingCharacters(in: .whitespacesAndNewlines)
+            if stripped.hasPrefix("{") || stripped.hasPrefix("[") {
+                if let indexedSlots = parseIndexedJSONObjectSlots(from: content, expectedCount: 1)
+                    ?? parseLooseIndexedJSONSlots(from: content, expectedCount: 1)
+                    ?? parseIndexedTranslationSlots(from: content, expectedCount: 1) {
+                    let finalized = try finalizeAvailableSlots(
+                        indexedSlots,
+                        sources: texts,
+                        allowSoftSingleFallback: true
+                    )
+                    return BatchSlotResult(slots: finalized, wasTruncated: wasTruncated)
+                }
+                if let structured = parseStructuredJSONIfPresent(from: content, expectedCount: 1) {
+                    let finalized = try finalizeAvailableSlots(
+                        structured.map(Optional.some),
+                        sources: texts,
+                        allowSoftSingleFallback: true
+                    )
+                    return BatchSlotResult(slots: finalized, wasTruncated: wasTruncated)
+                }
+            }
+            let candidateContent: String
+            if stripped.hasPrefix("0\t"), !texts[0].hasPrefix("0\t") {
+                candidateContent = String(stripped.dropFirst(2))
+            } else {
+                candidateContent = content
+            }
+            if let plain = parseSinglePlainText(from: candidateContent) {
+                let finalized = try finalizeAvailableSlots(
+                    [plain],
+                    sources: texts,
+                    allowSoftSingleFallback: true
+                )
+                return BatchSlotResult(slots: finalized, wasTruncated: wasTruncated)
+            }
+            return try emptyOrThrowOnTruncation()
+        }
+
+        func finalizePreservingTruncation(_ candidateSlots: [String?]) throws -> BatchSlotResult {
+            do {
+                let finalized = try finalizeAvailableSlots(
+                    candidateSlots,
+                    sources: texts,
+                    allowSoftSingleFallback: allowSoftSingleFallback
+                )
+                return BatchSlotResult(slots: finalized, wasTruncated: wasTruncated)
+            } catch TranslationError.invalidLLMResponse {
+                return try emptyOrThrowOnTruncation()
+            }
+        }
 
         if let indexedSlots = parseIndexedLineSlots(from: content, expectedCount: texts.count) {
-            return try finalizeAvailableSlots(indexedSlots, sources: texts)
+            return try finalizePreservingTruncation(indexedSlots)
         }
 
         if let indexedSlots = parseIndexedJSONObjectSlots(from: content, expectedCount: texts.count) {
-            return try finalizeAvailableSlots(indexedSlots, sources: texts)
+            return try finalizePreservingTruncation(indexedSlots)
         }
 
         if let indexedSlots = parseLooseIndexedJSONSlots(from: content, expectedCount: texts.count) {
-            return try finalizeAvailableSlots(indexedSlots, sources: texts)
+            return try finalizePreservingTruncation(indexedSlots)
         }
 
         if let indexedSlots = parseIndexedTranslationSlots(from: content, expectedCount: texts.count) {
-            return try finalizeAvailableSlots(
-                indexedSlots,
-                sources: texts
-            )
+            return try finalizePreservingTruncation(indexedSlots)
         }
 
         let parsed: [String]
@@ -663,13 +1072,10 @@ struct LLMTranslator: TranslationProvider {
                 stage: "translation",
                 outcome: "invalid_response"
             )
-            throw TranslationError.invalidLLMResponse
+            return try emptyOrThrowOnTruncation()
         }
 
-        return try finalizeAvailableSlots(
-            parsed.map(Optional.some),
-            sources: texts
-        )
+        return try finalizePreservingTruncation(parsed.map(Optional.some))
     }
 
     private final class StreamLineSlotTracker: @unchecked Sendable {
@@ -687,16 +1093,20 @@ struct LLMTranslator: TranslationProvider {
         }
 
         /// 流式增量展示严格按输入约定的 0-based 序号映射，绝不猜测 1-based 偏移，
-        /// 避免模型漏掉第 0 项时把后续译文全部错位 -1 渲染到错误位置。
-        /// 若模型实际输出 1-based，最终完整响应仍由 `makeIndexedSlots` 精确解析。
+        /// 并用 `batchWasIncomplete: true` 拦截因模型合并行前移而出现的极端长度错位。
         func ingest(line: String) -> [String?]? {
-            guard let parsed = translator.parseNumberedTranslationLine(line) else { return nil }
+            guard let parsed = translator.parseNumberedTranslationLine(line, maxIndex: expectedCount) else { return nil }
             let index = parsed.index
             guard (0..<expectedCount).contains(index) else { return nil }
             return lock.withLock {
                 guard slots[index] == nil else { return nil }
                 let source = sources[index]
-                guard translator.isValidTranslationSlot(parsed.text, source: source) else {
+                guard translator.isValidTranslationSlot(
+                    parsed.text,
+                    source: source,
+                    batchWasIncomplete: true,
+                    allowSoftSingleFallback: false
+                ) else {
                     return nil
                 }
                 slots[index] = parsed.text
@@ -712,6 +1122,22 @@ struct LLMTranslator: TranslationProvider {
         preferStreaming: Bool = false,
         onCompletedLine: (@Sendable (String) async -> Void)? = nil
     ) async throws -> String {
+        try await requestAssistantPayload(
+            systemPrompt: systemPrompt,
+            userPayload: userPayload,
+            timeoutInterval: timeoutInterval,
+            preferStreaming: preferStreaming,
+            onCompletedLine: onCompletedLine
+        ).content
+    }
+
+    private func requestAssistantPayload(
+        systemPrompt: String,
+        userPayload: String,
+        timeoutInterval: TimeInterval = 30,
+        preferStreaming: Bool = false,
+        onCompletedLine: (@Sendable (String) async -> Void)? = nil
+    ) async throws -> LLMResponsePayload {
         guard let url = settings.chatCompletionsURL else {
             throw TranslationError.invalidLLMEndpoint
         }
@@ -731,7 +1157,7 @@ struct LLMTranslator: TranslationProvider {
             if useStream,
                case .llmHTTPError(let statusCode) = error,
                (statusCode == 400 || statusCode == 422) {
-                let fallbackContent = try await performChatCompletionsRequest(
+                let fallbackPayload = try await performChatCompletionsRequest(
                     url: url,
                     host: host,
                     systemPrompt: systemPrompt,
@@ -742,7 +1168,7 @@ struct LLMTranslator: TranslationProvider {
                 )
                 // 仅在非流式重试成功时才确认该域名不支持 stream，避免因无关的 400/422 误拉黑。
                 LLMStreamingSupportCache.markUnsupported(host: host)
-                return fallbackContent
+                return fallbackPayload
             }
             throw error
         }
@@ -756,7 +1182,7 @@ struct LLMTranslator: TranslationProvider {
         timeoutInterval: TimeInterval,
         stream: Bool,
         onCompletedLine: (@Sendable (String) async -> Void)?
-    ) async throws -> String {
+    ) async throws -> LLMResponsePayload {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -788,11 +1214,11 @@ struct LLMTranslator: TranslationProvider {
         }
         if usesXiaomiMiMo {
             payload["thinking"] = ["type": "disabled"]
-            payload["max_completion_tokens"] = min(8_192, max(256, userPayload.count * 2))
+            payload["max_completion_tokens"] = min(8_192, max(512, userPayload.count * 3))
         }
         if usesDeepSeek {
             payload["thinking"] = ["type": "disabled"]
-            payload["max_tokens"] = min(4_096, max(256, userPayload.count * 2))
+            payload["max_tokens"] = min(4_096, max(512, userPayload.count * 3))
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
@@ -816,6 +1242,12 @@ struct LLMTranslator: TranslationProvider {
                 throw error
             }
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                if http.statusCode == 429 {
+                    LLMRateLimitTracker.recordRateLimit(
+                        host: host,
+                        retryAfter: Self.parseRetryAfterSeconds(from: http)
+                    )
+                }
                 let error = TranslationError.llmHTTPError(statusCode: http.statusCode)
                 logRequestFailed(host: host, startedAt: requestStartedAt, statusCode: http.statusCode, error: error)
                 throw error
@@ -832,7 +1264,7 @@ struct LLMTranslator: TranslationProvider {
                     "http_status": String((response as? HTTPURLResponse)?.statusCode ?? 200)
                 ]
             )
-            return try parseAssistantContent(from: data)
+            return try parseAssistantPayload(from: data)
         }
 
         let asyncBytes: URLSession.AsyncBytes
@@ -844,14 +1276,21 @@ struct LLMTranslator: TranslationProvider {
             throw error
         }
 
-        let httpStatus = (response as? HTTPURLResponse)?.statusCode ?? 200
+        let httpResponse = response as? HTTPURLResponse
+        let httpStatus = httpResponse?.statusCode ?? 200
         if !(200..<300).contains(httpStatus) {
+            if httpStatus == 429, let httpResponse {
+                LLMRateLimitTracker.recordRateLimit(
+                    host: host,
+                    retryAfter: Self.parseRetryAfterSeconds(from: httpResponse)
+                )
+            }
             let error = TranslationError.llmHTTPError(statusCode: httpStatus)
             logRequestFailed(host: host, startedAt: requestStartedAt, statusCode: httpStatus, error: error)
             throw error
         }
 
-        let contentType = (response as? HTTPURLResponse)?
+        let contentType = httpResponse?
             .value(forHTTPHeaderField: "Content-Type")?
             .lowercased() ?? ""
 
@@ -877,13 +1316,14 @@ struct LLMTranslator: TranslationProvider {
                     "http_status": String(httpStatus)
                 ]
             )
-            return try parseAssistantContent(from: bodyData)
+            return try parseAssistantPayload(from: bodyData)
         }
 
         var accumulated = ""
         var accumulatedReasoning = ""
         var pendingLine = ""
         var firstTokenMs: Int?
+        var finishReason: String?
         do {
             for try await rawLine in asyncBytes.lines {
                 try Task.checkCancellation()
@@ -891,11 +1331,14 @@ struct LLMTranslator: TranslationProvider {
                 guard trimmed.hasPrefix("data:") else { continue }
                 let payloadText = trimmed.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
                 if payloadText == "[DONE]" { break }
-                let (contentDelta, reasoningDelta) = Self.extractSSEContentDelta(from: payloadText)
-                if let reasoningDelta, !reasoningDelta.isEmpty {
+                let sseEvent = Self.extractSSEChunk(from: payloadText)
+                if let reason = sseEvent.finishReason, !reason.isEmpty {
+                    finishReason = reason
+                }
+                if let reasoningDelta = sseEvent.reasoning, !reasoningDelta.isEmpty {
                     accumulatedReasoning += reasoningDelta
                 }
-                guard let delta = contentDelta, !delta.isEmpty else {
+                guard let delta = sseEvent.content, !delta.isEmpty else {
                     continue
                 }
                 if firstTokenMs == nil {
@@ -937,10 +1380,24 @@ struct LLMTranslator: TranslationProvider {
         let finalContent = primaryContent.isEmpty
             ? accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
             : primaryContent
-        guard !finalContent.isEmpty else {
+        if finalContent.isEmpty {
+            if finishReason?.lowercased() == "length" {
+                return LLMResponsePayload(content: "", finishReason: finishReason)
+            }
             throw TranslationError.invalidLLMResponse
         }
-        return finalContent
+        return LLMResponsePayload(content: finalContent, finishReason: finishReason)
+    }
+
+    private static func parseRetryAfterSeconds(from response: HTTPURLResponse) -> TimeInterval? {
+        guard let raw = response.value(forHTTPHeaderField: "Retry-After")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let seconds = TimeInterval(raw),
+              seconds >= 0 else {
+            return nil
+        }
+        return seconds
     }
 
     private func logRequestFailed(
@@ -966,26 +1423,28 @@ struct LLMTranslator: TranslationProvider {
         )
     }
 
-    private static func extractSSEContentDelta(from jsonPayload: String) -> (content: String?, reasoning: String?) {
+    private static func extractSSEChunk(from jsonPayload: String) -> (content: String?, reasoning: String?, finishReason: String?) {
         guard let data = jsonPayload.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = root["choices"] as? [[String: Any]],
               let first = choices.first else {
-            return (nil, nil)
+            return (nil, nil, nil)
         }
+        let finishReason = first["finish_reason"] as? String
         if let delta = first["delta"] as? [String: Any] {
-            return (delta["content"] as? String, delta["reasoning_content"] as? String)
+            return (delta["content"] as? String, delta["reasoning_content"] as? String, finishReason)
         }
         if let message = first["message"] as? [String: Any] {
-            return (message["content"] as? String, message["reasoning_content"] as? String)
+            return (message["content"] as? String, message["reasoning_content"] as? String, finishReason)
         }
-        return (nil, nil)
+        return (nil, nil, finishReason)
     }
 
     private func primarySystemPrompt(
         sourceLanguage: String,
         targetLanguage: String,
         isRecoveryAttempt: Bool,
+        isIsolatedSingleItemRecovery: Bool = false,
         requestShape: TranslationRequestShape,
         recordCount: Int
     ) -> String {
@@ -1014,6 +1473,9 @@ struct LLMTranslator: TranslationProvider {
         case .mixed:
             shapeInstruction = "Records may be isolated words, short phrases, proper names, sentences, or document fragments. Apply the appropriate translation behavior to each record independently while preserving its boundary."
         }
+        let formatInstruction = (isIsolatedSingleItemRecovery && recordCount == 1)
+            ? "Return only the translated text directly on a single line, with no numbering, JSON, Markdown, explanations, source text, or extra fields."
+            : "Return exactly one line per record in the same order without merging or shifting records across ids: id, one tab, the complete translated record with protected content retained. Do not return JSON, Markdown, explanations, source text, or extra fields."
         // 固定指令前置以最大化 DeepSeek / OpenAI 服务端前缀缓存命中率，
         // 可变的题型指令与恢复指令置于末尾。
         return [
@@ -1022,10 +1484,9 @@ struct LLMTranslator: TranslationProvider {
             "Correct obvious OCR spacing errors only when the intended words are clear from context; do not invent content or alter identifiers.",
             "Write natural, concise Simplified Chinese for a native reader; translate meaning instead of copying English word order.",
             "An isolated alphabetic word is still a translation target: do not echo a short word merely because it is short or ambiguous; preserve only clear names, abbreviations, model identifiers, URLs, or code.",
-            "Preserve existing Simplified or Traditional Chinese text and numbers exactly; Japanese Kanji inside Japanese text must be translated rather than copied merely because it uses Han characters.",
+            "Preserve existing Simplified or Traditional Chinese text and numbers accurately; Japanese Kanji inside Japanese text must be translated rather than copied merely because it uses Han characters.",
             "Do not add Chinese that is not needed; preserve names, model identifiers, punctuation, URLs, and code.",
-            "Return exactly one line per record in the same order: id, one tab, the complete translated record with protected content retained.",
-            "Do not return JSON, Markdown, explanations, source text, or extra fields.",
+            formatInstruction,
             shapeInstruction,
             recoveryInstruction
         ].compactMap { $0 }.joined(separator: " ")
@@ -1067,13 +1528,20 @@ struct LLMTranslator: TranslationProvider {
         return isRecoveryAttempt ? 10 : 15
     }
 
-    private func makeUserPayload(texts: [String], context: [String] = []) -> String {
-        let records = texts.enumerated().map { index, text in
-            let singleLine = text
+    private func makeUserPayload(texts: [String], context: [String] = [], omitIndexPrefix: Bool = false) -> String {
+        let records: String
+        if omitIndexPrefix, texts.count == 1 {
+            records = texts[0]
                 .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            return "\(index)\t\(singleLine)"
-        }.joined(separator: "\n")
+        } else {
+            records = texts.enumerated().map { index, text in
+                let singleLine = text
+                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(index)\t\(singleLine)"
+            }.joined(separator: "\n")
+        }
         let contextLines = context
             .map {
                 $0.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
@@ -1089,48 +1557,169 @@ struct LLMTranslator: TranslationProvider {
         ].joined(separator: "\n")
     }
 
-    private func isValidTranslationSlot(_ normalized: String, source: String) -> Bool {
-        !translationNeedsRecovery(normalized, source: source)
-            && preservesExistingChinese(normalized, source: source)
-            && preservesExistingNumbers(normalized, source: source)
-            && preservesProtectedText(normalized, source: source)
+    private func validationFailureReason(
+        _ normalized: String,
+        source: String,
+        checkShift: Bool,
+        batchWasIncomplete: Bool,
+        allowSoftSingleFallback: Bool
+    ) -> String? {
+        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "empty" }
+        if looksLikeModelArtifact(trimmed) { return "artifact" }
+        if looksLikePolicyMistranslation(trimmed, source: source) { return "policy" }
+        if looksLikeUntranslatedSource(trimmed, source: source) { return "untranslated" }
+        if checkShift, looksLikeShiftedSlot(trimmed, source: source, batchWasIncomplete: batchWasIncomplete) {
+            return "shifted"
+        }
+        if !preservesExistingChinese(trimmed, source: source) { return "chinese" }
+        if !preservesProtectedText(trimmed, source: source) { return "protected" }
+        if !preservesExistingNumbers(trimmed, source: source) {
+            // 单条独立恢复时：若译文是通顺中文且包含真实中文数字表达（而非遗漏价格/百分比或篡改量级），允许软放行。
+            if allowSoftSingleFallback,
+               acceptsSoftNumericParaphrase(trimmed, source: source) {
+                return nil
+            }
+            return "numbers"
+        }
+        return nil
+    }
+
+    private func isValidTranslationSlot(
+        _ normalized: String,
+        source: String,
+        checkShift: Bool = true,
+        batchWasIncomplete: Bool = false,
+        allowSoftSingleFallback: Bool = false
+    ) -> Bool {
+        validationFailureReason(
+            normalized,
+            source: source,
+            checkShift: checkShift,
+            batchWasIncomplete: batchWasIncomplete,
+            allowSoftSingleFallback: allowSoftSingleFallback
+        ) == nil
     }
 
     private func finalizeAvailableSlots(
         _ slots: [String?],
-        sources: [String]
+        sources: [String],
+        allowSoftSingleFallback: Bool = false
     ) throws -> [String?] {
         guard slots.count == sources.count else { throw TranslationError.invalidLLMResponse }
+        let batchWasIncomplete = slots.contains { $0 == nil }
+        let shouldCheckShift = sources.count > 1
         var result = slots
+        var firstReason: String?
         for index in sources.indices {
             guard let translation = result[index] else { continue }
-            result[index] = isValidTranslationSlot(translation, source: sources[index]) ? translation : nil
+            if let reason = validationFailureReason(
+                translation,
+                source: sources[index],
+                checkShift: shouldCheckShift,
+                batchWasIncomplete: batchWasIncomplete,
+                allowSoftSingleFallback: allowSoftSingleFallback
+            ) {
+                if firstReason == nil { firstReason = reason }
+                result[index] = nil
+            }
         }
 
         let unavailableCount = result.filter { $0 == nil }.count
         guard unavailableCount < sources.count else {
+            var fields = ["total_count": String(sources.count)]
+            if let firstReason {
+                fields["validation_reason"] = firstReason
+            }
             ShotLensLogger.event(
                 "translation_validation_failed",
                 level: .warning,
                 stage: "translation_validation",
                 outcome: "all_unavailable",
-                fields: ["total_count": String(sources.count)]
+                fields: fields
             )
             throw TranslationError.invalidLLMResponse
         }
         if unavailableCount > 0 {
+            var fields = [
+                "completed_count": String(sources.count - unavailableCount),
+                "total_count": String(sources.count)
+            ]
+            if let firstReason {
+                fields["validation_reason"] = firstReason
+            }
             ShotLensLogger.event(
                 "translation_validation_partial",
                 level: .warning,
                 stage: "translation_validation",
                 outcome: "partial",
-                fields: [
-                    "completed_count": String(sources.count - unavailableCount),
-                    "total_count": String(sources.count)
-                ]
+                fields: fields
             )
         }
         return result
+    }
+
+    /// 拦截因模型合并前序短行导致的“槽位前移错位”（例如把下一整段 100 字译文塞进 14 字短行槽位）。
+    private func looksLikeShiftedSlot(
+        _ translation: String,
+        source: String,
+        batchWasIncomplete: Bool
+    ) -> Bool {
+        let trimmedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTranslation = translation.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSource.isEmpty, !trimmedTranslation.isEmpty else { return false }
+        guard trimmedSource.containsTranslatableLetterOutsideHan else { return false }
+        let ratio = Double(trimmedTranslation.count) / Double(max(trimmedSource.count, 1))
+        if batchWasIncomplete {
+            return trimmedTranslation.count >= 30 && ratio > 2.0
+        }
+        return trimmedTranslation.count >= 50 && ratio > 2.8
+    }
+
+    private func acceptsSoftNumericParaphrase(_ translation: String, source: String) -> Bool {
+        guard translation.containsCJK else { return false }
+        let sourceRuns = source.numberTextRuns
+        guard !sourceRuns.isEmpty else { return true }
+        // 含货币或百分比的原文不做软放行，避免漏掉价格/折扣（如 "$999" / "50%"）。
+        if source.range(of: #"[$€£¥₹₩%％]"#, options: .regularExpression) != nil {
+            return false
+        }
+        let chineseValues = Self.extractChineseNumeralValues(from: translation)
+        let translationNumbers = translation.numberTextRuns
+        if translationNumbers.isEmpty && chineseValues.isEmpty {
+            return false
+        }
+        let sourceIntCores: Set<Int> = Set(sourceRuns.compactMap { run in
+            let core = String(run.replacingOccurrences(of: ",", with: "").prefix { $0.isNumber })
+            return Int(core)
+        })
+        // 译文中若出现与原文完全不符的中文数字（例如 "5s" -> "十五秒" 解析为 15 != 5），直接拒绝。
+        if !chineseValues.isEmpty && chineseValues.isDisjoint(with: sourceIntCores) {
+            return false
+        }
+        let sourceDigitCores = Set(sourceRuns.map { run in
+            String(run.replacingOccurrences(of: ",", with: "").prefix { $0.isNumber || $0 == "." })
+        })
+        let hasCorruptedDigit = translationNumbers.contains { token in
+            let core = String(token.replacingOccurrences(of: ",", with: "").prefix { $0.isNumber || $0 == "." })
+            guard !core.isEmpty else { return false }
+            if sourceDigitCores.contains(core) {
+                let hadMagnitude = sourceRuns.contains { run in
+                    let cleaned = run.replacingOccurrences(of: ",", with: "")
+                    let lower = cleaned.lowercased()
+                    if cleaned == "\(core)m", translation.contains("分") || translation.contains("米") {
+                        return false
+                    }
+                    return lower == "\(core)k" || lower == "\(core)m" || lower == "\(core)b"
+                }
+                if hadMagnitude {
+                    return translation.range(of: #"[千万亿]|[kKmMbB]"#, options: .regularExpression) == nil
+                }
+                return false
+            }
+            return true
+        }
+        return !hasCorruptedDigit && !chineseValues.isEmpty
     }
 
     private func looksLikeUntranslatedSource(_ translation: String, source: String) -> Bool {
@@ -1145,7 +1734,12 @@ struct LLMTranslator: TranslationProvider {
     }
 
     private func preservesExistingChinese(_ translation: String, source: String) -> Bool {
-        source.chineseTextRunsNeedingProtection.allSatisfy { translation.contains($0) }
+        let runs = source.chineseTextRunsNeedingProtection
+        guard !runs.isEmpty else { return true }
+        let simplifiedTranslation = translation.normalizedToSimplifiedChinese
+        return runs.allSatisfy { run in
+            translation.contains(run) || simplifiedTranslation.contains(run.normalizedToSimplifiedChinese)
+        }
     }
 
     private func preservesExistingNumbers(_ translation: String, source: String) -> Bool {
@@ -1155,12 +1749,84 @@ struct LLMTranslator: TranslationProvider {
             let noCommaRun = run.replacingOccurrences(of: ",", with: "")
             if Self.containsStandaloneNumber(noCommaRun, in: normalizedTranslation) { return true }
 
-            // 允许把可翻译的时间/倍数/序数后缀自然翻成中文（如 5s -> 5 秒、10x -> 10 倍、1st -> 第1/第一），
-            // 但数字本身必须以独立边界保留（不能让 5s 误命中 15 或 50），也不允许 k/m/b 丢量级。
-            let digitPrefix = String(noCommaRun.prefix { $0.isNumber || $0 == "." })
-            let suffix = String(noCommaRun.dropFirst(digitPrefix.count)).lowercased()
-            guard !digitPrefix.isEmpty, !suffix.isEmpty else { return false }
+            // 常见固定习语/组合：24/7 -> 全天候 / 24小时
+            if source.contains("24/7"), (noCommaRun == "24" || noCommaRun == "7"),
+               translation.contains("全天候") || translation.contains("24小时") || translation.contains("24 小时") {
+                return true
+            }
 
+            // 百分比：30% -> 30% / 30％ / 百分之30；100% -> 百分百 / 百分之百
+            if noCommaRun.hasSuffix("%") {
+                let digits = String(noCommaRun.dropLast())
+                if Self.containsStandaloneNumber(digits, in: normalizedTranslation),
+                   translation.contains("%") || translation.contains("％") || translation.contains("百分之") {
+                    return true
+                }
+                if digits == "100", translation.contains("百分百") || translation.contains("百分之百") {
+                    return true
+                }
+                return false
+            }
+
+            let digitPrefix = String(noCommaRun.prefix { $0.isNumber || $0 == "." })
+            let rawSuffix = String(noCommaRun.dropFirst(digitPrefix.count))
+            let suffix = rawSuffix.lowercased()
+            guard !digitPrefix.isEmpty else { return false }
+
+            // 裸数字（无单位）：
+            // 1. 允许大数按中文万/亿换算（如 50,000 -> 5万、200,000,000 -> 2亿）；
+            // 2. 非货币场景允许 0–10 的独立中文数字（排除“一个/一定/一般”与“十五”误命中）。
+            if suffix.isEmpty {
+                if Self.matchesBareNumberChineseUnit(digitPrefix, in: translation, normalizedTranslation: normalizedTranslation) {
+                    return true
+                }
+                if !source.hasCurrencyPrefix(before: run),
+                   Self.containsStandaloneChineseNumeral(for: digitPrefix, in: translation) {
+                    return true
+                }
+                return false
+            }
+
+            // 年代表达：1990s / 2020s / 90s -> 20世纪90年代 / 90年代 / 九十年代 / 2020年代
+            if suffix == "s", Self.matchesDecade(digitPrefix, in: translation, normalizedTranslation: normalizedTranslation) {
+                return true
+            }
+
+            // 维度缩写：3D -> 三维 / 立体，2D -> 二维 / 平面
+            if suffix == "d" {
+                if digitPrefix == "3", translation.contains("三维") || translation.contains("立体") {
+                    return true
+                }
+                if digitPrefix == "2", translation.contains("二维") || translation.contains("平面") {
+                    return true
+                }
+            }
+
+            // 小写 `m` 在非货币场景下常见于时间/长度（5m ago -> 5 分钟前，500m -> 500 米）
+            if rawSuffix == "m", !source.hasCurrencyPrefix(before: run) {
+                if Self.containsStandaloneNumber(digitPrefix, in: normalizedTranslation),
+                   translation.contains("分") || translation.contains("米") {
+                    return true
+                }
+                if Self.containsStandaloneChineseNumeral(for: digitPrefix, in: translation),
+                   translation.contains("分") || translation.contains("米") {
+                    return true
+                }
+            }
+
+            // 量级缩写（k / M / B）：严格校验等价量级（如 2k <-> 2000/2千/两千、10k <-> 1万、1.5M <-> 150万、100M <-> 1亿、2B <-> 20亿），
+            // 绝不放行丢失量级的裸数字（2k -> 2 仍会被拒绝）。
+            if suffix == "k" || suffix == "m" || suffix == "b" {
+                return Self.matchesMagnitudeEquivalent(
+                    digitPrefix: digitPrefix,
+                    suffix: suffix,
+                    in: translation,
+                    normalizedTranslation: normalizedTranslation
+                )
+            }
+
+            // 允许把可翻译的时间/倍数/序数后缀自然翻成中文（如 5s -> 5 秒、10x -> 10 倍、1st -> 第1/第一），
+            // 但数字本身必须以独立边界保留（不能让 5s 误命中 15 或 十五）。
             let translatableUnitSuffixes: Set<String> = [
                 "s", "sec", "secs", "ms", "min", "mins", "h", "hr", "hrs",
                 "d", "day", "days", "w", "wk", "wks", "y", "yr", "yrs",
@@ -1174,8 +1840,232 @@ struct LLMTranslator: TranslationProvider {
                translation.contains(chineseOrdinal) {
                 return true
             }
+            if Self.containsStandaloneChineseNumeral(for: digitPrefix, in: translation) {
+                return true
+            }
             return false
         }
+    }
+
+    private static func matchesBareNumberChineseUnit(
+        _ digitPrefix: String,
+        in translation: String,
+        normalizedTranslation: String
+    ) -> Bool {
+        guard let value = Double(digitPrefix), value.isFinite, value >= 10_000 else { return false }
+        let wan = formatCompactNumber(value / 10_000)
+        if containsNumberWithUnit(wan, unit: "万", in: normalizedTranslation) {
+            return true
+        }
+        if let chineseForms = smallChineseNumerals[wan],
+           chineseForms.contains(where: { translation.contains("\($0)万") }) {
+            return true
+        }
+        if value >= 100_000_000 {
+            let yi = formatCompactNumber(value / 100_000_000)
+            if containsNumberWithUnit(yi, unit: "亿", in: normalizedTranslation) {
+                return true
+            }
+            if let chineseForms = smallChineseNumerals[yi],
+               chineseForms.contains(where: { translation.contains("\($0)亿") }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func matchesDecade(
+        _ digitPrefix: String,
+        in translation: String,
+        normalizedTranslation: String
+    ) -> Bool {
+        guard digitPrefix.hasSuffix("0") else { return false }
+        let decadeTwoDigits: String
+        if digitPrefix.count == 4, digitPrefix.allSatisfy(\.isNumber) {
+            if containsStandaloneNumber(digitPrefix, in: normalizedTranslation) {
+                return true
+            }
+            decadeTwoDigits = String(digitPrefix.suffix(2))
+        } else if digitPrefix.count == 2, digitPrefix.allSatisfy(\.isNumber) {
+            decadeTwoDigits = digitPrefix
+        } else {
+            return false
+        }
+        if translation.contains("\(decadeTwoDigits)年代") || translation.contains("\(decadeTwoDigits) 年代") {
+            return true
+        }
+        if let chineseDecade = chineseDecadeMap[decadeTwoDigits], translation.contains(chineseDecade) {
+            return true
+        }
+        return false
+    }
+
+    private static func matchesMagnitudeEquivalent(
+        digitPrefix: String,
+        suffix: String,
+        in translation: String,
+        normalizedTranslation: String
+    ) -> Bool {
+        guard let value = Double(digitPrefix), value.isFinite, value > 0 else { return false }
+        switch suffix {
+        case "k":
+            let expanded = value * 1_000
+            if expanded.isFinite,
+               let exactInt = Int(exactly: expanded),
+               containsStandaloneNumber(String(exactInt), in: normalizedTranslation) {
+                return true
+            }
+            if containsNumberWithUnit(digitPrefix, unit: "千", in: normalizedTranslation) {
+                return true
+            }
+            if let chineseForms = smallChineseNumerals[digitPrefix],
+               chineseForms.contains(where: { translation.contains("\($0)千") }) {
+                return true
+            }
+            if value >= 10 {
+                let wan = formatCompactNumber(value / 10)
+                if containsNumberWithUnit(wan, unit: "万", in: normalizedTranslation) {
+                    return true
+                }
+                if let chineseForms = smallChineseNumerals[wan],
+                   chineseForms.contains(where: { translation.contains("\($0)万") }) {
+                    return true
+                }
+            }
+            return false
+        case "m":
+            let expanded = value * 1_000_000
+            if expanded.isFinite,
+               let exactInt = Int(exactly: expanded),
+               containsStandaloneNumber(String(exactInt), in: normalizedTranslation) {
+                return true
+            }
+            if containsNumberWithUnit(digitPrefix, unit: "百万", in: normalizedTranslation) {
+                return true
+            }
+            if let chineseForms = smallChineseNumerals[digitPrefix],
+               chineseForms.contains(where: { translation.contains("\($0)百万") }) {
+                return true
+            }
+            let wan = formatCompactNumber(value * 100)
+            if containsNumberWithUnit(wan, unit: "万", in: normalizedTranslation) {
+                return true
+            }
+            if value >= 100 {
+                let yi = formatCompactNumber(value / 100)
+                if containsNumberWithUnit(yi, unit: "亿", in: normalizedTranslation) {
+                    return true
+                }
+                if let chineseForms = smallChineseNumerals[yi],
+                   chineseForms.contains(where: { translation.contains("\($0)亿") }) {
+                    return true
+                }
+            }
+            return false
+        case "b":
+            if containsNumberWithUnit(digitPrefix, unit: "十亿", in: normalizedTranslation) {
+                return true
+            }
+            let yi = formatCompactNumber(value * 10)
+            if containsNumberWithUnit(yi, unit: "亿", in: normalizedTranslation) {
+                return true
+            }
+            if digitPrefix == "1", translation.contains("十亿") {
+                return true
+            }
+            return false
+        default:
+            return false
+        }
+    }
+
+    private static func containsNumberWithUnit(_ number: String, unit: String, in text: String) -> Bool {
+        let escapedNumber = NSRegularExpression.escapedPattern(for: number)
+        let escapedUnit = NSRegularExpression.escapedPattern(for: unit)
+        let pattern = "(?<!\\d)\(escapedNumber)\\s*\(escapedUnit)"
+        return text.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private static func formatCompactNumber(_ value: Double) -> String {
+        guard value.isFinite else { return "" }
+        let rounded = value.rounded()
+        if abs(value - rounded) < 1e-6, let exactInt = Int(exactly: rounded) {
+            return String(exactInt)
+        }
+        var formatted = String(format: "%.2f", value)
+        while formatted.hasSuffix("0") { formatted.removeLast() }
+        if formatted.hasSuffix(".") { formatted.removeLast() }
+        return formatted
+    }
+
+    private static func containsStandaloneChineseNumeral(for digitPrefix: String, in translation: String) -> Bool {
+        guard let target = Int(digitPrefix), target >= 0, target <= 9_999 else { return false }
+        return extractChineseNumeralValues(from: translation).contains(target)
+    }
+
+    /// 将译文中独立出现的中文数字词（如 五、十二、二十五、两千）确定性解析为整数集合，
+    /// 避免“十五”误命中 5、或“一个/一般”误命中 1。
+    private static func extractChineseNumeralValues(from translation: String) -> Set<Int> {
+        let cleaned = strippingCommonNonNumericChineseWords(translation)
+        guard let regex = try? NSRegularExpression(pattern: #"[零〇一二两三四五六七八九十百千万]+"#) else {
+            return []
+        }
+        let nsText = cleaned as NSString
+        var values = Set<Int>()
+        for match in regex.matches(in: cleaned, range: NSRange(location: 0, length: nsText.length)) {
+            let token = nsText.substring(with: match.range)
+            if let parsed = parseChineseInteger(token) {
+                values.insert(parsed)
+            }
+        }
+        return values
+    }
+
+    private static func parseChineseInteger(_ token: String) -> Int? {
+        let digitMap: [Character: Int] = [
+            "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+            "五": 5, "六": 6, "七": 7, "八": 8, "九": 9
+        ]
+        let unitMap: [Character: Int] = ["十": 10, "百": 100, "千": 1_000, "万": 10_000]
+        var total = 0
+        var section = 0
+        var currentDigit = 0
+        var hasDigit = false
+        for ch in token {
+            if let d = digitMap[ch] {
+                currentDigit = d
+                hasDigit = true
+            } else if let unit = unitMap[ch] {
+                if unit == 10_000 {
+                    section = (section + (hasDigit ? currentDigit : 0))
+                    if section == 0 { return nil }
+                    total += section * 10_000
+                    section = 0
+                } else {
+                    let multiplier = hasDigit ? currentDigit : (unit == 10 ? 1 : 0)
+                    guard multiplier > 0 else { return nil }
+                    section += multiplier * unit
+                }
+                currentDigit = 0
+                hasDigit = false
+            } else {
+                return nil
+            }
+        }
+        let result = total + section + (hasDigit ? currentDigit : 0)
+        return result
+    }
+
+    private static func strippingCommonNonNumericChineseWords(_ text: String) -> String {
+        let nonNumericWords = [
+            "一个", "一定", "一般", "一直", "一样", "一切", "一致", "一些", "一起",
+            "一下", "一点", "一旦", "一向", "一律", "一再", "一贯", "一边", "一面", "一会儿"
+        ]
+        var cleaned = text
+        for word in nonNumericWords {
+            cleaned = cleaned.replacingOccurrences(of: word, with: "")
+        }
+        return cleaned
     }
 
     private static func containsStandaloneNumber(_ token: String, in text: String) -> Bool {
@@ -1189,8 +2079,32 @@ struct LLMTranslator: TranslationProvider {
         "6": "第六", "7": "第七", "8": "第八", "9": "第九", "10": "第十"
     ]
 
+    private static let chineseDecadeMap: [String: String] = [
+        "00": "零零年代", "10": "一零年代", "20": "二十年代", "30": "三十年代",
+        "40": "四十年代", "50": "五十年代", "60": "六十年代", "70": "七十年代",
+        "80": "八十年代", "90": "九十年代"
+    ]
+
+    private static let smallChineseNumerals: [String: [String]] = [
+        "0": ["零"], "1": ["一"], "2": ["二", "两"], "3": ["三"], "4": ["四"],
+        "5": ["五"], "6": ["六"], "7": ["七"], "8": ["八"], "9": ["九"], "10": ["十"]
+    ]
+
     private func preservesProtectedText(_ translation: String, source: String) -> Bool {
-        source.protectedTextRuns.allSatisfy { translation.contains($0) }
+        let lowerTranslation = translation.lowercased()
+        return source.protectedTextRuns.allSatisfy { token in
+            if translation.contains(token) { return true }
+            if token.hasPrefix("`"), token.hasSuffix("`"), token.count > 2 {
+                let inner = String(token.dropFirst().dropLast())
+                return translation.contains(inner)
+            }
+            if token.lowercased().hasPrefix("http://")
+                || token.lowercased().hasPrefix("https://")
+                || token.lowercased().hasPrefix("www.") {
+                return lowerTranslation.contains(token.lowercased())
+            }
+            return false
+        }
     }
 
     private func translationNeedsRecovery(_ translation: String, source: String) -> Bool {
@@ -1258,15 +2172,24 @@ struct LLMTranslator: TranslationProvider {
         return sourceTerms.contains { lowercased.contains($0) }
     }
 
-    private func parseAssistantContent(from data: Data) throws -> String {
+    private func parseAssistantPayload(from data: Data) throws -> LLMResponsePayload {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = root["choices"] as? [[String: Any]],
               let first = choices.first,
-              let message = first["message"] as? [String: Any],
-              let content = firstNonEmptyString(in: message, keys: ["content", "reasoning_content"]) else {
+              let message = first["message"] as? [String: Any] else {
             throw TranslationError.invalidLLMResponse
         }
-        return content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finishReason = first["finish_reason"] as? String
+        if let content = firstNonEmptyString(in: message, keys: ["content", "reasoning_content"]) {
+            return LLMResponsePayload(
+                content: content.trimmingCharacters(in: .whitespacesAndNewlines),
+                finishReason: finishReason
+            )
+        }
+        if finishReason?.lowercased() == "length" {
+            return LLMResponsePayload(content: "", finishReason: finishReason)
+        }
+        throw TranslationError.invalidLLMResponse
     }
 
     private func parseTranslations(from content: String, expectedCount: Int) throws -> [String] {
@@ -1294,10 +2217,35 @@ struct LLMTranslator: TranslationProvider {
     }
 
     private func parseIndexedLineSlots(from content: String, expectedCount: Int) -> [String?]? {
-        let indexed = content
+        let lines = content
             .strippingCodeFence
             .components(separatedBy: .newlines)
-            .compactMap { parseNumberedTranslationLine($0) }
+        var indexed: [(Int, String)] = []
+        var seenRawIndexes = Set<Int>()
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let parsed = parseNumberedTranslationLine(trimmed, maxIndex: expectedCount),
+               !seenRawIndexes.contains(parsed.index) {
+                // 若前面已按 0-based 解析出序号，后续若碰到等于 expectedCount 的编号行（如段内列表），归并回当前段落而非破坏整批。
+                if seenRawIndexes.contains(0) && parsed.index >= expectedCount {
+                    let last = indexed[indexed.count - 1]
+                    let separator = (last.1.containsCJK || trimmed.containsCJK) ? "" : " "
+                    indexed[indexed.count - 1] = (last.0, last.1 + separator + trimmed)
+                } else {
+                    indexed.append(parsed)
+                    seenRawIndexes.insert(parsed.index)
+                }
+            } else if !indexed.isEmpty,
+                      !trimmed.isProtocolEnvelopeLine,
+                      !looksLikeExplanation(trimmed),
+                      !looksLikeModelArtifact(trimmed) {
+                // 模型在长段落译文中插入了未编号换行或段内编号列表时，将其拼接回当前序号，避免破坏整批或丢失后半段。
+                let last = indexed[indexed.count - 1]
+                let separator = (last.1.containsCJK || trimmed.containsCJK) ? "" : " "
+                indexed[indexed.count - 1] = (last.0, last.1 + separator + trimmed)
+            }
+        }
         return makeIndexedSlots(from: indexed, expectedCount: expectedCount)
     }
 
@@ -1425,14 +2373,15 @@ struct LLMTranslator: TranslationProvider {
         return slots
     }
 
-    private func makeBatches(from texts: [String]) -> [[String]] {
+    private func makeBatches(from texts: [String], itemLimit: Int? = nil) -> [[String]] {
+        let effectiveLimit = max(1, itemLimit ?? maxBatchItemCount)
         var batches: [[String]] = []
         var current: [String] = []
         var currentCharacters = 0
 
         for text in texts {
             let count = text.count
-            let wouldExceedCount = current.count >= maxBatchItemCount
+            let wouldExceedCount = current.count >= effectiveLimit
             let wouldExceedCharacters = !current.isEmpty && currentCharacters + count > maxBatchCharacterCount
             if wouldExceedCount || wouldExceedCharacters {
                 batches.append(current)
@@ -1488,21 +2437,29 @@ struct LLMTranslator: TranslationProvider {
         return values
     }
 
-    private func parseNumberedTranslationLine(_ line: String) -> (index: Int, text: String)? {
-        let pattern = #"^\s*(\d+)\s*(?:\t|[.)、:：-])\s*(.+?)\s*$"#
+    private func parseNumberedTranslationLine(_ line: String, maxIndex: Int? = nil) -> (index: Int, text: String)? {
+        // 兼容常见编号分隔形式：0\t译文、0. 译文、0) 译文、0、译文、0: 译文、0- 译文、[0] 译文、(0) 译文、#0 译文、0 | 译文、0　译文。
+        // 要求括号成对闭合、# 后有分隔符，且 `.` / `:` / `-` 后不得紧跟数字（避免误切 "0.5 秒"、"1-2 天"、"1:1 比例"、"(1万)"）。
+        let pattern = #"^\s*(?:\[\s*(\d+)\s*\]\s*(?:[:：\-|｜\t\u3000]|\s)+|\(\s*(\d+)\s*\)\s*(?:[:：\-|｜\t\u3000]|\s)+|#\s*(\d+)\s*(?:[:：\-|｜\t\u3000]|\s)+|(\d+)\s*(?:\t|[)）、：|｜\u3000]|[.:-](?!\d)|\s{2,})\s*)(.+?)\s*$"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let nsLine = line as NSString
         let match = regex.firstMatch(
             in: line,
             range: NSRange(location: 0, length: nsLine.length)
         )
-        guard let match,
-              match.numberOfRanges == 3,
-              let index = Int(nsLine.substring(with: match.range(at: 1))) else {
+        guard let match, match.numberOfRanges == 6 else { return nil }
+        let indexRange = (1...4)
+            .map { match.range(at: $0) }
+            .first { $0.location != NSNotFound }
+        guard let indexRange,
+              let index = Int(nsLine.substring(with: indexRange)) else {
+            return nil
+        }
+        if let maxIndex, index > maxIndex {
             return nil
         }
 
-        let text = nsLine.substring(with: match.range(at: 2))
+        let text = nsLine.substring(with: match.range(at: 5))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         return (index, text)
@@ -1721,7 +2678,7 @@ private extension String {
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var isProtocolEnvelopeLine: Bool {
+    var isProtocolEnvelopeLine: Bool {
         let lowercased = self.lowercased()
         if lowercased.hasPrefix("http/")
             || lowercased.hasPrefix("content-type:")
@@ -1736,7 +2693,9 @@ private extension String {
 
     private var bestQuotedCJKSegment: String? {
         let text = trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.contains("{") || text.contains("[") || text.contains("\"") || text.contains("“") else {
+        // 仅在整段明显是 JSON / 括号包裹的畸形对象片段时抽取引号内中文，
+        // 绝不能把正常中文句子里的引号词（例如：点击“保存”按钮以继续。）截断成单个词。
+        guard text.hasPrefix("{") || (text.hasPrefix("[") && text.hasSuffix("]")) else {
             return nil
         }
         let pattern = #"[\"“”']([^\"“”']*[一-龥][^\"“”']*)[\"“”']"#
@@ -1791,14 +2750,25 @@ private extension String {
     }
 
     var numberTextRuns: [String] {
+        // 仅提取独立起始的数字串，避免把 Y2K / Y2Q / B2B / Web3 等字母数字专名中间拆成数量校验。
         guard let regex = try? NSRegularExpression(
-            pattern: #"\d+(?:[.,]\d+)*(?:%|[A-Za-z]+)?"#
+            pattern: #"(?<![A-Za-z])\d+(?:[.,]\d+)*(?:%|[A-Za-z]+)?"#
         ) else { return [] }
         let nsText = self as NSString
         return regex.matches(
             in: self,
             range: NSRange(location: 0, length: nsText.length)
         ).map { nsText.substring(with: $0.range) }
+    }
+
+    var normalizedToSimplifiedChinese: String {
+        applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? self
+    }
+
+    func hasCurrencyPrefix(before token: String) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: token)
+        let pattern = #"[$€£¥₹₩]\s*"# + escaped
+        return range(of: pattern, options: .regularExpression) != nil
     }
 
     var protectedTextRuns: [String] {
@@ -1840,8 +2810,27 @@ private extension String {
         let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isLikelyProductIdentifier { return true }
         if protectedTextRuns.contains(trimmed) { return true }
+        if Self.knownProtectedProperNames.contains(trimmed.lowercased()) { return true }
+        // 点分技术标识/文件名/域名（如 config.json、api.deepseek.com、ShotLens.app）或命令行标志/路径
+        if !trimmed.contains(" ") {
+            if trimmed.range(of: #"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$"#, options: .regularExpression) != nil {
+                return true
+            }
+            if trimmed.hasPrefix("--") || trimmed.hasPrefix("@") || trimmed.contains("_") || trimmed.contains("::") {
+                return true
+            }
+        }
         return false
     }
+
+    private static let knownProtectedProperNames: Set<String> = [
+        "anthropic", "apple", "claude", "cloudflare", "cursor", "deepseek", "discord",
+        "docker", "figma", "firebase", "gemini", "github", "gitlab", "google",
+        "homebrew", "ios", "ipados", "javascript", "kubernetes", "linux", "macos",
+        "meta", "microsoft", "notion", "nvidia", "openai", "python", "raycast",
+        "react", "rust", "shotlens", "slack", "stripe", "supabase", "swift",
+        "typescript", "vercel", "vue", "xcode"
+    ]
 
     var englishTranslationCandidate: String {
         replacingOccurrences(

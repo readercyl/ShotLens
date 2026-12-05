@@ -147,6 +147,16 @@ struct TranslationEndpointSmoke {
         try await assertUnitSuffixedNumbersPassWithoutFalseRetry()
         try await assertMagnitudeLossAndSubstringNumberMatchStillRejected()
         try await assertSSESkippedZeroDoesNotShiftSlots()
+        try await assertDecadeIdiomsAndAlphanumericTermsPassWithoutFalseRetry()
+        try await assertChineseMagnitudesAndTraditionalChinesePass()
+        try await assertShiftedSlotIsRejectedAndRecoveredIndividually()
+        try await assertMultilineAndBracketedNumberedLinesParse()
+        try await assertLengthTruncationSplitsRecoveryBatch()
+        try await assertSingleBatchTransient429RecoversAndDowngradesConcurrency()
+        try await assertStubbornBatchMissEscalatesToIsolatedPlainTextRecovery()
+        try await assertAdversarialNumericAndParsingEdgeCases()
+        try await assertZeroSlotLengthTruncationStillSplitsRecovery()
+        try await assertTransportFailureDoesNotCascadeIntoStage2FanOut()
 
         print("Translation endpoint smoke test passed.")
     }
@@ -1354,6 +1364,337 @@ struct TranslationEndpointSmoke {
         }
     }
 
+    private static func assertDecadeIdiomsAndAlphanumericTermsPassWithoutFalseRetry() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContent = [
+            "0\t你可能还记得千年虫问题。全世界都担心午夜来临电脑会失灵。",
+            "1\t加密领域自20世纪90年代中期以来也有一个类似版本：Y2Q，即量子计算机能够破解非对称加密的那一天。",
+            "2\t支持全天候三维渲染，准确度百分百。"
+        ].joined(separator: "\n")
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        let result = try await translator.translate([
+            "You probably remember Y2K. The world worried computers would fail at midnight.",
+            "Encryption has had an analogous version since the mid-1990s: Y2Q, the date at which quantum computers break asymmetric encryption.",
+            "Supports 24/7 3D rendering with 100% accuracy."
+        ], from: "en", to: "zh-Hans")
+        guard result.count == 3,
+              result[0].contains("千年虫"),
+              result[1].contains("20世纪90年代中期"),
+              result[2].contains("全天候"),
+              MockOpenAIProtocol.requestBodies.count == 1 else {
+            throw TestFailure("Expected Y2K, mid-1990s, 24/7, 3D, 100% natural translations to pass on first try, requests=\(MockOpenAIProtocol.requestBodies.count), result=\(result)")
+        }
+    }
+
+    private static func assertChineseMagnitudesAndTraditionalChinesePass() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContent = [
+            "0\t支持 1万 名用户、150万 次调用与 20亿 参数",
+            "1\t请点击设置开启，并运行 npm test"
+        ].joined(separator: "\n")
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        let result = try await translator.translate([
+            "Supports 10k users, 1.5M calls, and 2B parameters",
+            "請點擊 Settings 開啟, and run `npm test`"
+        ], from: "auto", to: "zh-Hans")
+        guard result.count == 2,
+              MockOpenAIProtocol.requestBodies.count == 1 else {
+            throw TestFailure("Expected Chinese magnitudes, Traditional->Simplified Chinese, and code inner text to pass on first try, requests=\(MockOpenAIProtocol.requestBodies.count)")
+        }
+    }
+
+    private static func assertShiftedSlotIsRejectedAndRecoveredIndividually() async throws {
+        MockOpenAIProtocol.reset()
+        let shiftedParagraph = "加密领域自20世纪90年代中期以来也有一个类似版本：Y2Q，即量子计算机能够破解保护大部分互联网的非对称加密的那一天。这种加密在信息于网上传输时保障其私密性，比如你的应用发送和接收的密码、支付和消息。"
+        MockOpenAIProtocol.assistantContentQueue = [
+            // 主批次：模型把 1+2 合并并把第 3 段前移塞进第 2 槽（ahead of time.）
+            [
+                "0\t你可能还记得千年虫，人们担心午夜时钟归零时电脑会失灵。",
+                "1\t2000年午夜来临时几乎什么都没发生，因为工程师们提前完成了工作。",
+                "2\t\(shiftedParagraph)"
+            ].joined(separator: "\n"),
+            // 阶段 1 恢复：精准归位 2 和 3
+            [
+                "0\t提前完成。",
+                "1\t\(shiftedParagraph)"
+            ].joined(separator: "\n")
+        ]
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        let result = try await translator.translate([
+            "You probably remember Y2K. The world worried computers would fail when the clock hit",
+            "2000. Then midnight came and almost nothing happened, because engineers did the work",
+            "ahead of time.",
+            "Encryption has had an analogous version since the mid-1990s: Y2Q, the date at which quantum computers are able to break the asymmetric encryption that protects most of the internet."
+        ], from: "en", to: "zh-Hans")
+        guard result[2] == "提前完成。",
+              result[3] == shiftedParagraph,
+              MockOpenAIProtocol.requestBodies.count == 2 else {
+            throw TestFailure("Expected shifted paragraph in short slot to be rejected and recovered accurately: \(result)")
+        }
+    }
+
+    private static func assertMultilineAndBracketedNumberedLinesParse() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContent = "[0] 第一段前半句。\n第一段后半句续行。\n1 | 第二段译文。"
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        let result = try await translator.translate([
+            "First sentence of paragraph one. Second sentence of paragraph one.",
+            "Second paragraph text."
+        ], from: "en", to: "zh-Hans")
+        guard result == ["第一段前半句。第一段后半句续行。", "第二段译文。"],
+              MockOpenAIProtocol.requestBodies.count == 1 else {
+            throw TestFailure("Expected bracketed/piped indexes and multiline continuations to parse locally, got \(result)")
+        }
+    }
+
+    private static func assertLengthTruncationSplitsRecoveryBatch() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.finishReasonQueue = ["length", "stop", "stop"]
+        MockOpenAIProtocol.assistantContentQueue = [
+            "0\t第一项",
+            "0\t第二项\n1\t第三项",
+            "0\t第四项"
+        ]
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        let result = try await translator.translate([
+            "First item text",
+            "Second item text",
+            "Third item text",
+            "Fourth item text"
+        ], from: "en", to: "zh-Hans")
+        guard result == ["第一项", "第二项", "第三项", "第四项"],
+              MockOpenAIProtocol.requestBodies.count == 3 else {
+            throw TestFailure("Expected finish_reason=length to split recovery into smaller sub-batches, got \(result), requests=\(MockOpenAIProtocol.requestBodies.count)")
+        }
+    }
+
+    private static func assertSingleBatchTransient429RecoversAndDowngradesConcurrency() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.statusCodeQueue = [429, 200]
+        MockOpenAIProtocol.retryAfterQueue = ["0.1", ""]
+        MockOpenAIProtocol.assistantContentQueue = ["", "0\t你好"]
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-ratelimit.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        let singleResult = try await translator.translate(["Hello"], from: "en", to: "zh-Hans")
+        guard singleResult == ["你好"], MockOpenAIProtocol.requestBodies.count == 2 else {
+            throw TestFailure("Expected single-batch transient 429 to recover automatically, got \(singleResult), requests=\(MockOpenAIProtocol.requestBodies.count)")
+        }
+
+        // 紧接着同一域名发起 8 块请求：应因 429 冷却期自动降级为单路顺序请求（maxConcurrentRequests == 1）
+        MockOpenAIProtocol.resetCountersOnly()
+        let eightItems = (0..<8).map { "Rate-limited host item \($0)" }
+        let eightTranslations = (0..<8).map { "\($0)\t顺序译文\($0)" }.joined(separator: "\n")
+        MockOpenAIProtocol.assistantContent = eightTranslations
+        MockOpenAIProtocol.responseDelay = 0.03
+        let downgraded = try await translator.translate(eightItems, from: "en", to: "zh-Hans")
+        guard downgraded.count == 8,
+              MockOpenAIProtocol.requestBodies.count == 1,
+              MockOpenAIProtocol.maximumConcurrentRequests == 1 else {
+            throw TestFailure("Expected 429 cooldown to downgrade 8-item request to sequential single batch, requests=\(MockOpenAIProtocol.requestBodies.count), max=\(MockOpenAIProtocol.maximumConcurrentRequests)")
+        }
+    }
+
+    private static func assertStubbornBatchMissEscalatesToIsolatedPlainTextRecovery() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContentQueue = [
+            "0\t已完成的第一项",
+            "unparseable batch garbage"
+        ]
+        MockOpenAIProtocol.responseByBodyMatcher = { body in
+            if body.contains("Stubborn second item") && !body.contains("Stubborn third item") {
+                return "第二项纯文本译文"
+            }
+            if body.contains("Stubborn third item") && !body.contains("Stubborn second item") {
+                return "第三项纯文本译文"
+            }
+            return nil
+        }
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        let result = try await translator.translate([
+            "Completed first item",
+            "Stubborn second item",
+            "Stubborn third item"
+        ], from: "en", to: "zh-Hans")
+        guard result == ["已完成的第一项", "第二项纯文本译文", "第三项纯文本译文"],
+              MockOpenAIProtocol.requestBodies.count == 4 else {
+            throw TestFailure("Expected stubborn missing items to escalate to isolated plain-text recovery: \(result), requests=\(MockOpenAIProtocol.requestBodies.count)")
+        }
+        // 验证阶段 2 单条恢复不带 0\t 编号前缀
+        let thirdBody = MockOpenAIProtocol.requestBodies[2]
+        let fourthBody = MockOpenAIProtocol.requestBodies[3]
+        guard !thirdBody.contains(#"0\tStubborn"#), !fourthBody.contains(#"0\tStubborn"#) else {
+            throw TestFailure("Expected isolated single-item recovery payload to omit index prefix")
+        }
+    }
+
+    private static func assertAdversarialNumericAndParsingEdgeCases() async throws {
+        // 1. 超大数值+m 不崩溃；小写 5m 分钟/米、100M->1亿、50,000->5万 一次通过；小数/范围/括号不被误切
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContent = [
+            "0\t时间戳 1764940800000m 已记录，5 分钟前更新，距离 500 米",
+            "1\t1亿活跃用户与 5万 名开发者，耗时 0.5 秒（1-2 天交付）"
+        ].joined(separator: "\n")
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        let ok = try await translator.translate([
+            "Timestamp 1764940800000m recorded, updated 5m ago, distance 500m",
+            "100M active users and 50,000 developers, takes 0.5 seconds (1-2 days delivery)"
+        ], from: "en", to: "zh-Hans")
+        guard ok.count == 2, MockOpenAIProtocol.requestBodies.count == 1 else {
+            throw TestFailure("Expected huge timestamp + 5m + 100M/50,000 + decimals to pass on first try, got \(ok)")
+        }
+
+        // 2. 孤立单条纯文本恢复：保留 "0.5 秒" / "1. 第一步" / 带引号正文 / "[1] “量子计算”参考" 及 JSON 包装的非中文专名
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContentQueue = [
+            "0\t完成项",
+            "bad batch"
+        ]
+        MockOpenAIProtocol.responseByBodyMatcher = { body in
+            if body.contains("0.5 seconds") && !body.contains("First step") {
+                return "0.5 秒内完成"
+            }
+            if body.contains("First step action") && !body.contains("0.5 seconds") {
+                return "1. 第一步操作"
+            }
+            if body.contains("Click the") && !body.contains("0.5 seconds") {
+                return "点击“保存”按钮以继续。"
+            }
+            if body.contains("Reference on") && !body.contains("0.5 seconds") {
+                return "[1] “量子计算”参考"
+            }
+            return nil
+        }
+        let isolated = try await translator.translate([
+            "Done item",
+            "Completed in 0.5 seconds",
+            "1. First step action",
+            "Click the \"Save\" button to continue.",
+            "[1] Reference on \"Quantum Computing\""
+        ], from: "en", to: "zh-Hans")
+        guard isolated == ["完成项", "0.5 秒内完成", "1. 第一步操作", "点击“保存”按钮以继续。", "[1] “量子计算”参考"] else {
+            throw TestFailure("Isolated single-item recovery must not strip decimal, list prefix, or quoted prose: \(isolated)")
+        }
+
+        // 2b. 孤立单条恢复若模型返回 JSON 包装的非中文专名（如 {"0":"GitHub"}），应先解包而非返回原始 JSON
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContentQueue = [
+            "0\t完成项",
+            "bad batch"
+        ]
+        MockOpenAIProtocol.responseByBodyMatcher = { body in
+            if body.contains("GitHub") && !body.contains("Done item") && !body.contains("Second item") {
+                return #"{"0":"GitHub"}"#
+            }
+            if body.contains("Second item") && !body.contains("Done item") && !body.contains("GitHub") {
+                return "第二项"
+            }
+            return nil
+        }
+        let jsonWrapped = try await translator.translate([
+            "Done item",
+            "GitHub",
+            "Second item"
+        ], from: "en", to: "zh-Hans")
+        guard jsonWrapped == ["完成项", "GitHub", "第二项"],
+              MockOpenAIProtocol.requestBodies.count == 4 else {
+            throw TestFailure("Isolated single-item recovery must unwrap JSON for non-CJK identifiers: \(jsonWrapped), requests=\(MockOpenAIProtocol.requestBodies.count)")
+        }
+
+        // 3. 丢掉价格/百分比不能借“一个”蒙混过关；"5s" 不能被“十五秒”误放行
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContent = "这是一个非常优惠的方案"
+        do {
+            _ = try await translator.translate(["Price is $999 and 50% off"], from: "en", to: "zh-Hans")
+            throw TestFailure("Expected dropped price/percentage not to pass via generic 一个")
+        } catch is TestFailure {
+            throw TestFailure("Expected dropped price/percentage not to pass via generic 一个")
+        } catch {}
+
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContent = "等待十五秒"
+        do {
+            _ = try await translator.translate(["Wait 5s"], from: "en", to: "zh-Hans")
+            throw TestFailure("Expected 5s not to match 十五秒")
+        } catch is TestFailure {
+            throw TestFailure("Expected 5s not to match 十五秒")
+        } catch {}
+    }
+
+    private static func assertZeroSlotLengthTruncationStillSplitsRecovery() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.finishReasonQueue = ["length", "stop", "stop"]
+        MockOpenAIProtocol.assistantContentQueue = [
+            "",
+            "0\t第一项\n1\t第二项",
+            "0\t第三项\n1\t第四项"
+        ]
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        let result = try await translator.translate([
+            "Item A text", "Item B text", "Item C text", "Item D text"
+        ], from: "en", to: "zh-Hans")
+        guard result == ["第一项", "第二项", "第三项", "第四项"],
+              MockOpenAIProtocol.requestBodies.count == 3 else {
+            throw TestFailure("Expected 0-slot finish_reason=length to split Stage 1 into 2 half batches, requests=\(MockOpenAIProtocol.requestBodies.count)")
+        }
+    }
+
+    private static func assertTransportFailureDoesNotCascadeIntoStage2FanOut() async throws {
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.statusCodeQueue = [429, 429, 429]
+        MockOpenAIProtocol.retryAfterQueue = ["0.05", "0.05", "0.05"]
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-ratelimit.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        do {
+            _ = try await translator.translate(["One", "Two", "Three", "Four"], from: "en", to: "zh-Hans")
+            throw TestFailure("Expected persistent 429 to fail without Stage 2 fan-out")
+        } catch is TestFailure {
+            throw TestFailure("Expected persistent 429 to fail without Stage 2 fan-out")
+        } catch {
+            // 1 次主批 + 阶段 1 最多 2 次（含 1 次退避重试）= 3 次，绝不触发阶段 2 的 4×2 扇出
+            guard MockOpenAIProtocol.requestBodies.count == 3 else {
+                throw TestFailure("Expected 429 failure to stop at 3 bounded requests without Stage 2 fan-out, got \(MockOpenAIProtocol.requestBodies.count)")
+            }
+        }
+    }
+
     private static func restore(_ value: Any?, forKey key: String) {
         let defaults = UserDefaults.standard
         if let value {
@@ -1393,10 +1734,13 @@ private final class MockOpenAIProtocol: URLProtocol {
     private static var maxConcurrentRequests = 0
     static var assistantContent = "0\t你好\n1\t世界"
     static var assistantContentQueue: [String] = []
+    static var responseByBodyMatcher: ((String) -> String?)?
     static var sseChunks: [String] = []
     static var chatStatusCode = 200
     static var modelsStatusCode = 200
     static var statusCodeQueue: [Int] = []
+    static var finishReasonQueue: [String] = []
+    static var retryAfterQueue: [String] = []
     static var responseDelay: TimeInterval = 0
 
     static var requestedHosts: [String] {
@@ -1442,6 +1786,7 @@ private final class MockOpenAIProtocol: URLProtocol {
     }
 
     static func reset() {
+        LLMTranslator.resetRuntimeCachesForTesting()
         lock.lock()
         hosts = []
         paths = []
@@ -1453,10 +1798,32 @@ private final class MockOpenAIProtocol: URLProtocol {
         maxConcurrentRequests = 0
         assistantContent = "0\t你好\n1\t世界"
         assistantContentQueue = []
+        responseByBodyMatcher = nil
         sseChunks = []
         chatStatusCode = 200
         modelsStatusCode = 200
         statusCodeQueue = []
+        finishReasonQueue = []
+        retryAfterQueue = []
+        responseDelay = 0
+        lock.unlock()
+    }
+
+    static func resetCountersOnly() {
+        lock.lock()
+        hosts = []
+        paths = []
+        authorizations = []
+        apiKeys = []
+        bodies = []
+        timeouts = []
+        activeRequests = 0
+        maxConcurrentRequests = 0
+        assistantContentQueue = []
+        sseChunks = []
+        statusCodeQueue = []
+        finishReasonQueue = []
+        retryAfterQueue = []
         responseDelay = 0
         lock.unlock()
     }
@@ -1464,6 +1831,7 @@ private final class MockOpenAIProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool {
         request.url?.host == "shotlens-test.local"
             || request.url?.host == "shotlens-nostream.local"
+            || request.url?.host == "shotlens-ratelimit.local"
             || request.url?.host == "api.xiaomimimo.com"
             || request.url?.host == "api.deepseek.com"
     }
@@ -1477,17 +1845,24 @@ private final class MockOpenAIProtocol: URLProtocol {
         let content: String
         let statusCode: Int
         let delay: TimeInterval
+        let requestBody = Self.bodyString(from: request)
+        let finishReason: String?
+        let retryAfter: String?
         Self.lock.lock()
-        if Self.assistantContentQueue.isEmpty {
+        if let matched = Self.responseByBodyMatcher?(requestBody) {
+            content = matched
+        } else if Self.assistantContentQueue.isEmpty {
             content = Self.assistantContent
         } else {
             content = Self.assistantContentQueue.removeFirst()
         }
+        finishReason = Self.finishReasonQueue.isEmpty ? nil : Self.finishReasonQueue.removeFirst()
+        retryAfter = Self.retryAfterQueue.isEmpty ? nil : Self.retryAfterQueue.removeFirst()
         Self.hosts.append(request.url?.host ?? "")
         Self.paths.append(path)
         Self.authorizations.append(request.value(forHTTPHeaderField: "Authorization") ?? "")
         Self.apiKeys.append(request.value(forHTTPHeaderField: "api-key") ?? "")
-        Self.bodies.append(Self.bodyString(from: request))
+        Self.bodies.append(requestBody)
         Self.timeouts.append(request.timeoutInterval)
         if !Self.statusCodeQueue.isEmpty {
             statusCode = Self.statusCodeQueue.removeFirst()
@@ -1539,23 +1914,29 @@ private final class MockOpenAIProtocol: URLProtocol {
             return
         }
 
+        var choiceObj: [String: Any] = [
+            "message": [
+                "content": content
+            ]
+        ]
+        if let finishReason {
+            choiceObj["finish_reason"] = finishReason
+        }
         let body: String = statusCode == 200
             ? try! String(data: JSONSerialization.data(withJSONObject: [
-                "choices": [
-                    [
-                        "message": [
-                            "content": content
-                        ]
-                    ]
-                ]
+                "choices": [choiceObj]
             ]), encoding: .utf8)!
             : #"{"error":{"message":"not found"}}"#
 
+        var headers = ["Content-Type": "application/json"]
+        if let retryAfter, !retryAfter.isEmpty {
+            headers["Retry-After"] = retryAfter
+        }
         let response = HTTPURLResponse(
             url: request.url!,
             statusCode: statusCode,
             httpVersion: "HTTP/1.1",
-            headerFields: ["Content-Type": "application/json"]
+            headerFields: headers
         )!
         let finish = { [self] in
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

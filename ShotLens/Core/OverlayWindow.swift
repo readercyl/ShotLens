@@ -1627,7 +1627,8 @@ enum OverlayTranslationLayout {
     static func anchoredRects(
         for items: [OverlayTranslationLayoutItem],
         canvas: CGRect,
-        padding: CGFloat = 16
+        padding: CGFloat = 16,
+        obstacles: [CGRect] = []
     ) -> [CGRect] {
         let horizontalPadding: CGFloat = 0
         let verticalPadding: CGFloat = 0
@@ -1636,31 +1637,40 @@ enum OverlayTranslationLayout {
             dy: verticalPadding
         )
         let ordered = items.sorted(by: readingOrder)
+        let barrierRects = ordered.map(\.displayRect) + obstacles
         return ordered.map { item in
             let source = item.displayRect
-            let sameRow = ordered
+            let otherRects = barrierRects.filter { candidate in
+                let isSameBlock = abs(candidate.minX - source.minX) < 2
+                    && abs(candidate.minY - source.minY) < 2
+                    && abs(candidate.width - source.width) < 2
+                    && abs(candidate.height - source.height) < 2
+                return !isSameBlock
+            }
+            let sameRow = otherRects
                 .filter {
-                    guard $0.displayRect.minX > source.minX else { return false }
+                    guard $0.minX > source.minX else { return false }
                     let overlap = max(
                         0,
-                        min($0.displayRect.maxY, source.maxY)
-                            - max($0.displayRect.minY, source.minY)
+                        min($0.maxY, source.maxY)
+                            - max($0.minY, source.minY)
                     )
-                    let minHeight = max(1, min($0.displayRect.height, source.height))
+                    let minHeight = max(1, min($0.height, source.height))
                     let aligned = overlap / minHeight >= 0.35
-                        || abs($0.displayRect.midY - source.midY) <= max(4, minHeight * 0.35)
+                        || abs($0.midY - source.midY) <= max(4, minHeight * 0.35)
                     return aligned
                 }
-                .min { $0.displayRect.minX < $1.displayRect.minX }
-            let right = sameRow.map { $0.displayRect.minX - 8 } ?? contentRect.maxX
-            let nextRow = ordered
+                .min { $0.minX < $1.minX }
+            let right = sameRow.map { $0.minX - 8 } ?? contentRect.maxX
+            let nextRow = otherRects
                 .filter {
-                    $0.displayRect.minY > source.maxY + max(4, source.height * 0.25)
-                        && $0.displayRect.maxX > source.minX
-                        && $0.displayRect.minX < source.maxX
+                    $0.minY >= source.maxY - 2
+                        && $0.midY > source.maxY
+                        && $0.maxX > source.minX
+                        && $0.minX < source.maxX
                 }
-                .min { $0.displayRect.minY < $1.displayRect.minY }
-            let bottom = nextRow.map { $0.displayRect.minY - 8 } ?? contentRect.maxY
+                .min { $0.minY < $1.minY }
+            let bottom = nextRow.map { $0.minY - 8 } ?? contentRect.maxY
             let left = max(contentRect.minX, source.minX)
             let top = max(contentRect.minY, source.minY)
             let rightEdge = min(contentRect.maxX, max(source.maxX, right))
@@ -1944,11 +1954,13 @@ final class OverlayContentView: NSView {
             missingBackgroundCache.removeAll(keepingCapacity: true)
             sampledColorCache.removeAll(keepingCapacity: true)
             overflowLogCache.removeAll(keepingCapacity: true)
+            semanticBlockPixelRects = []
             needsDisplay = true
         }
     }
     var displayScale: CGFloat = 1.0
     var translatedBlocks: [TranslatedBlock] = []
+    private var semanticBlockPixelRects: [CGRect] = []
     private var displayMode: OverlayDisplayMode = .translation
     private var restoredBackgroundCache: [OverlayBackgroundCacheKey: CGImage] = [:]
     private var missingBackgroundCache: Set<OverlayBackgroundCacheKey> = []
@@ -1977,6 +1989,7 @@ final class OverlayContentView: NSView {
     /// 在翻译网络/推理等待期间，提前在后台线程并行计算文字区域的背景修复补丁，
     /// 译文到达后 `draw(_:)` 直接命中缓存，将主线程渲染耗时压至 1–3 ms。
     func prewarmBackgroundPatches(for blocks: [TextBlock]) {
+        semanticBlockPixelRects = blocks.map(\.boundingBox)
         guard let screenshot, !blocks.isEmpty else { return }
         let targets: [(OverlayBackgroundCacheKey, CGRect, TextBlockVisualStyle)] = blocks.compactMap { block in
             let key = OverlayBackgroundCacheKey(block.boundingBox)
@@ -2078,10 +2091,19 @@ final class OverlayContentView: NSView {
 
         let renderMode = OverlayTranslationLayout.renderMode(for: layoutItems, canvas: bounds)
         if renderMode == .anchored {
+            let obstacleRects = semanticBlockPixelRects.compactMap { pixelRect -> CGRect? in
+                let rect = OverlayGeometry.displayRect(
+                    forPixelRect: pixelRect,
+                    screenshotPixelSize: screenshotSize,
+                    displayBounds: bounds
+                ).intersection(bounds)
+                return rect.width > 0 && rect.height > 0 ? rect : nil
+            }
             drawAnchoredTranslations(
                 layoutItems,
                 canvas: bounds,
-                paragraphStyle: paragraphStyle
+                paragraphStyle: paragraphStyle,
+                obstacles: obstacleRects
             )
             return
         }
@@ -2138,9 +2160,10 @@ final class OverlayContentView: NSView {
     private func drawAnchoredTranslations(
         _ items: [OverlayTranslationLayoutItem],
         canvas: CGRect,
-        paragraphStyle: NSParagraphStyle
+        paragraphStyle: NSParagraphStyle,
+        obstacles: [CGRect] = []
     ) {
-        let rects = OverlayTranslationLayout.anchoredRects(for: items, canvas: canvas)
+        let rects = OverlayTranslationLayout.anchoredRects(for: items, canvas: canvas, obstacles: obstacles)
         let ordered = items.sorted {
             if abs($0.displayRect.minY - $1.displayRect.minY) > 6 {
                 return $0.displayRect.minY < $1.displayRect.minY

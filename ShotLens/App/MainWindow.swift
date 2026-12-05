@@ -4,13 +4,15 @@ import ServiceManagement
 
 private enum SettingsStyle {
     static let pagePadding: CGFloat = 16
-    static let cardSpacing: CGFloat = 10
+    static let pageVerticalPadding: CGFloat = 14
+    static let cardSpacing: CGFloat = 8
     static let cardPadding: CGFloat = 14
+    static let cardVerticalPadding: CGFloat = 11
     static let cardCornerRadius: CGFloat = 11
     static let cardOpacity = 0.035
     static let headingSize: CGFloat = 12
     static let headingIconSpacing: CGFloat = 5
-    static let headingContentSpacing: CGFloat = 10
+    static let headingContentSpacing: CGFloat = 8
     static let rowSpacing: CGFloat = 6
     static let rowHeight: CGFloat = 28
     static let rowLabelSize: CGFloat = 14
@@ -30,8 +32,7 @@ private enum SettingsStyle {
     }
 
     static let windowWidth: CGFloat = 430
-    static let maxWindowHeight: CGFloat = 580
-    static let bottomPadding: CGFloat = 18
+    static let bottomPadding: CGFloat = 14
     static var cardWidth: CGFloat { windowWidth - 2 * pagePadding }
     static var cardContentWidth: CGFloat { cardWidth - 2 * cardPadding }
 }
@@ -91,6 +92,7 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
     private static let apiDetailsExpandedKey = "ShotLens_API_DetailsExpanded"
     private static let lastAutomaticUpdateCheckKey = "ShotLens_LastAutomaticUpdateCheck"
     private var window: NSWindow?
+    private var settingsScrollView: NSScrollView?
     private var settingsStack: NSStackView?
     private var settingsDocument: NSView?
     private var permissionStatusLabel: NSTextField?
@@ -222,10 +224,12 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
 
         let scrollView = NSScrollView()
         scrollView.backgroundColor = .textBackgroundColor
-        scrollView.hasVerticalScroller = true
+        scrollView.hasVerticalScroller = false
+        scrollView.verticalScrollElasticity = .none
         scrollView.scrollerStyle = .overlay
         scrollView.autohidesScrollers = true
         window.contentView = scrollView
+        settingsScrollView = scrollView
 
         let document = SettingsDocumentView()
         scrollView.documentView = document
@@ -241,7 +245,7 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
 
         NSLayoutConstraint.activate([
             root.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: SettingsStyle.pagePadding),
-            root.topAnchor.constraint(equalTo: document.topAnchor, constant: SettingsStyle.pagePadding)
+            root.topAnchor.constraint(equalTo: document.topAnchor, constant: SettingsStyle.pageVerticalPadding)
         ])
 
         root.addArrangedSubview(makeHeader())
@@ -430,6 +434,7 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
         headerRow.alignment = .centerY
         headerRow.spacing = 8
         headerRow.widthAnchor.constraint(equalToConstant: SettingsStyle.cardContentWidth).isActive = true
+        headerRow.heightAnchor.constraint(greaterThanOrEqualToConstant: SettingsStyle.rowHeight).isActive = true
 
         headerRow.addArrangedSubview(makeSectionHeading("离线加速", symbol: "bolt.fill"))
         let spacer = NSView()
@@ -578,8 +583,9 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
         card.alignment = .leading
         card.distribution = .fill
         card.spacing = SettingsStyle.rowSpacing
-        let padding = SettingsStyle.cardPadding
-        card.edgeInsets = NSEdgeInsets(top: padding, left: padding, bottom: padding, right: padding)
+        let hPadding = SettingsStyle.cardPadding
+        let vPadding = SettingsStyle.cardVerticalPadding
+        card.edgeInsets = NSEdgeInsets(top: vPadding, left: hPadding, bottom: vPadding, right: hPadding)
         card.wantsLayer = true
         card.updateBackground()
         card.layer?.cornerRadius = SettingsStyle.cardCornerRadius
@@ -790,20 +796,30 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
     private func updateWindowHeight(in newWindow: NSWindow? = nil, animated: Bool) {
         guard let window = newWindow ?? window, let settingsStack, let settingsDocument else { return }
         settingsStack.layoutSubtreeIfNeeded()
-        let contentHeight = ceil(settingsStack.fittingSize.height) + SettingsStyle.pagePadding + SettingsStyle.bottomPadding
+        let contentHeight = ceil(settingsStack.fittingSize.height) + SettingsStyle.pageVerticalPadding + SettingsStyle.bottomPadding
         settingsDocument.setFrameSize(NSSize(width: SettingsStyle.windowWidth, height: contentHeight))
         let screenFrame = (window.screen ?? NSScreen.main)?.visibleFrame
         let idealHeight = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: SettingsStyle.windowWidth, height: contentHeight)).height
-        let maxHeight = min(SettingsStyle.maxWindowHeight, screenFrame.map { $0.height - 24 } ?? SettingsStyle.maxWindowHeight)
+        let maxHeight = screenFrame.map { max(360, $0.height - 32) } ?? idealHeight
         let targetHeight = min(idealHeight, maxHeight)
-        var frame = window.frame
-        guard abs(frame.height - targetHeight) > 0.5 else { return }
-        frame.origin.y += frame.height - targetHeight
-        if let screenFrame {
-            frame.origin.y = max(screenFrame.minY, frame.origin.y)
+        let needsScrolling = idealHeight > maxHeight + 0.5
+        if let scrollView = settingsScrollView {
+            scrollView.hasVerticalScroller = needsScrolling
+            scrollView.verticalScrollElasticity = needsScrolling ? .automatic : .none
         }
-        frame.size.height = targetHeight
-        window.setFrame(frame, display: true, animate: animated)
+        var frame = window.frame
+        if abs(frame.height - targetHeight) > 0.5 {
+            frame.origin.y += frame.height - targetHeight
+            if let screenFrame {
+                frame.origin.y = max(screenFrame.minY, frame.origin.y)
+            }
+            frame.size.height = targetHeight
+            window.setFrame(frame, display: true, animate: animated)
+        }
+        if !needsScrolling, let scrollView = settingsScrollView {
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
     }
 
     private var displayVersion: String {
@@ -970,6 +986,9 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
         case .unsupportedOS:
             break
         }
+        if window != nil {
+            updateWindowHeight(animated: false)
+        }
     }
 
     @MainActor
@@ -1116,8 +1135,9 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
         UserDefaults.standard.set(isApiDetailsExpanded, forKey: Self.apiDetailsExpandedKey)
         updateAPIExpandedState()
         refreshStatus()
-        updateWindowHeight(animated: true)
-        if isApiDetailsExpanded, let details = apiDetailsContainer {
+        if isApiDetailsExpanded,
+           settingsScrollView?.hasVerticalScroller == true,
+           let details = apiDetailsContainer {
             DispatchQueue.main.async {
                 details.scrollToVisible(details.bounds)
             }

@@ -126,8 +126,12 @@ private struct FlowGroup {
         let nextRect = row.boundingBox
         let minHeight = max(1, min(previousRect.height, nextRect.height))
         let maxHeight = max(1, max(previousRect.height, nextRect.height))
-        let continuesSentence = nextBlock.text.startsWithLowercaseLetter
+        let nextStartsListItem = nextBlock.text.startsWithListMarker
+        let continuesSentence = !nextStartsListItem && (
+            nextBlock.text.startsWithLowercaseLetter
             || previousBlock.text.endsWithContinuationMarker
+            || (previousBlock.text.endsMidSentenceWord && nextBlock.text.startsWithSentenceContinuation)
+        )
         let minimumHeightRatio: CGFloat = continuesSentence ? 0.45 : 0.55
         guard minHeight / maxHeight >= minimumHeightRatio else {
             return false
@@ -143,6 +147,7 @@ private struct FlowGroup {
         let horizontalOverlap = max(0, min(previousRect.maxX, nextRect.maxX) - max(previousRect.minX, nextRect.minX))
         let minWidth = max(1, min(previousRect.width, nextRect.width))
         let leftAligned = abs(previousRect.minX - nextRect.minX) <= max(18, minHeight * 1.25)
+        let tightlyLeftAligned = abs(previousRect.minX - nextRect.minX) <= max(10, minHeight * 0.45)
         let centerAligned = abs(previousRect.midX - nextRect.midX) <= max(20, minWidth * 0.22)
         let stronglyOverlapping = horizontalOverlap / minWidth >= 0.55
         let modestIndent = nextRect.minX >= previousRect.minX
@@ -150,8 +155,21 @@ private struct FlowGroup {
         guard leftAligned || centerAligned || stronglyOverlapping || modestIndent else { return false }
 
         let baseGap = max(4, minHeight * 0.35)
-        if verticalGap <= baseGap { return true }
-        return continuesSentence && verticalGap <= max(10, minHeight * 0.95)
+        if verticalGap <= baseGap { return !nextStartsListItem }
+        if continuesSentence && verticalGap <= max(10, minHeight * 0.95) {
+            return true
+        }
+        // 现代网页/文档正文常见 1.4x–1.8x 行距，同一段落的换行可能以大写句首或数字开头（如 2000.）。
+        // 仅当下一行不是列表项、严格左对齐、字号与样式一致、上一行已铺开至正文宽度且行距小于常见段间距时合并，
+        // 避免把独立标题、列表项、日期指标或短标签误并入正文。
+        let continuesWrappedProse = !nextStartsListItem
+            && tightlyLeftAligned
+            && minHeight / maxHeight >= 0.78
+            && previousBlock.text.count >= 24
+            && previousRect.width >= minHeight * 10
+            && previousRect.width >= nextRect.width * 0.75
+            && verticalGap <= max(10, minHeight * 0.78)
+        return continuesWrappedProse
     }
 }
 
@@ -289,7 +307,30 @@ private extension String {
     }
 
     var startsWithLowercaseLetter: Bool {
-        first(where: \.isLetter)?.isLowercase == true
+        first(where: { $0.isLetter || $0.isNumber })?.isLowercase == true
+    }
+
+    var endsMidSentenceWord: Bool {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = trimmed.last, last.isLetter || last.isNumber else { return false }
+        return trimmed.split(whereSeparator: \.isWhitespace).count >= 2
+    }
+
+    var startsWithSentenceContinuation: Bool {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return false }
+        if first.isLowercase { return true }
+        if "\"'“‘([（【".contains(first) {
+            return trimmed.dropFirst().first(where: \.isLetter)?.isLowercase == true
+        }
+        return false
+    }
+
+    var startsWithListMarker: Bool {
+        range(
+            of: #"^\s*(?:[-*•▪▸◦‣–—]\s+|\d{1,3}\s*[.)、:：]\s+)"#,
+            options: .regularExpression
+        ) != nil
     }
 
     var startsWithContinuationToken: Bool {

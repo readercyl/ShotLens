@@ -30,6 +30,7 @@ struct OverlayGeometrySmoke {
         try assertToolbarTimeColors()
         try assertAlignedLabelsShareFontSizeWithoutFlatteningHeadings()
         try assertUnrelatedColumnDoesNotTruncateAnchoredParagraph()
+        try assertPartialAnchoredRectStopsBeforeUntranslatedObstacle()
 
         print("Overlay geometry smoke test passed.")
     }
@@ -52,6 +53,43 @@ struct OverlayGeometrySmoke {
         let rects = OverlayTranslationLayout.anchoredRects(for: items, canvas: CGRect(x: 0, y: 0, width: 800, height: 300))
         guard rects[0].maxY == 300 else {
             throw TestFailure("A separate column must not shorten another region's text area")
+        }
+    }
+
+    private static func assertPartialAnchoredRectStopsBeforeUntranslatedObstacle() throws {
+        // 复现部分译文态：上方短块已翻译，中间长段落尚未翻译（obstacle），下方段落已翻译。
+        // 上方译文块严禁向下越界覆盖中间尚未翻译的原文区域。
+        let topRect = CGRect(x: 20, y: 20, width: 600, height: 24)
+        let untranslatedObstacle = CGRect(x: 20, y: 68, width: 600, height: 110)
+        let bottomRect = CGRect(x: 20, y: 204, width: 600, height: 24)
+        let items = [
+            OverlayTranslationLayoutItem(block: translatedBlock("上方译文", rect: topRect), displayRect: topRect),
+            OverlayTranslationLayoutItem(block: translatedBlock("下方译文", rect: bottomRect), displayRect: bottomRect)
+        ]
+        let rects = OverlayTranslationLayout.anchoredRects(
+            for: items,
+            canvas: CGRect(x: 0, y: 0, width: 800, height: 300),
+            obstacles: [topRect, untranslatedObstacle, bottomRect]
+        )
+        guard rects.count == 2,
+              rects[0].maxY <= untranslatedObstacle.minY - 8 + 0.01 else {
+            throw TestFailure("Translated block overlapped an untranslated obstacle below it: \(rects[0]) vs \(untranslatedObstacle)")
+        }
+
+        // 反向验证：上方为 150pt 高的多行长段落，下方仅距 18pt 处有未翻译原文块（18 < 150*0.25）
+        let tallParagraph = CGRect(x: 20, y: 20, width: 600, height: 150)
+        let nearbyObstacle = CGRect(x: 20, y: 188, width: 600, height: 60)
+        let tallItems = [
+            OverlayTranslationLayoutItem(block: translatedBlock("上方多行长译文", rect: tallParagraph), displayRect: tallParagraph)
+        ]
+        let tallRects = OverlayTranslationLayout.anchoredRects(
+            for: tallItems,
+            canvas: CGRect(x: 0, y: 0, width: 800, height: 320),
+            obstacles: [tallParagraph, nearbyObstacle]
+        )
+        guard tallRects.count == 1,
+              tallRects[0].maxY <= nearbyObstacle.minY - 8 + 0.01 else {
+            throw TestFailure("Tall multi-line paragraph overlapped a nearby untranslated obstacle below it: \(tallRects[0]) vs \(nearbyObstacle)")
         }
     }
 
