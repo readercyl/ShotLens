@@ -30,6 +30,7 @@ private enum SettingsStyle {
     }
 
     static let windowWidth: CGFloat = 430
+    static let maxWindowHeight: CGFloat = 580
     static let bottomPadding: CGFloat = 18
     static var cardWidth: CGFloat { windowWidth - 2 * pagePadding }
     static var cardContentWidth: CGFloat { cardWidth - 2 * cardPadding }
@@ -424,9 +425,30 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
     }
 
     private func makeOfflineAccelerationCard() -> NSView {
-        let card = makeCard(title: "离线加速", symbol: "bolt.fill")
+        let headerRow = NSStackView()
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 8
+        headerRow.widthAnchor.constraint(equalToConstant: SettingsStyle.cardContentWidth).isActive = true
+
+        headerRow.addArrangedSubview(makeSectionHeading("离线加速", symbol: "bolt.fill"))
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        headerRow.addArrangedSubview(spacer)
+
+        let status = label("", font: .systemFont(ofSize: 13, weight: .medium), color: .secondaryLabelColor)
+        offlinePackStatusLabel = status
+        headerRow.addArrangedSubview(status)
+
+        applySecondaryButtonStyle(offlinePackActionButton)
+        setSecondaryButtonTitle(offlinePackActionButton, "下载")
+        offlinePackActionButton.target = self
+        offlinePackActionButton.action = #selector(offlinePackActionClicked)
+        headerRow.addArrangedSubview(offlinePackActionButton)
 
         let offlineSwitch = SettingsSwitchControl(frame: .zero)
+        offlineSwitch.toolTip = "本地离线翻译"
+        offlineSwitch.setAccessibilityLabel("本地离线翻译")
         offlineSwitch.isOn = AppleTranslationEngine.isOfflineAccelerationEnabled
         offlineSwitch.onChange = { [weak offlineSwitch] in
             guard let offlineSwitch else { return }
@@ -435,25 +457,12 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
                 AppleTranslationEngine.shared.refreshAvailabilityAndPrewarm()
             }
         }
+        offlineSwitch.isHidden = true
         offlineAccelerationSwitch = offlineSwitch
-        card.addArrangedSubview(makeSwitchRow("本地离线翻译", control: offlineSwitch))
+        headerRow.addArrangedSubview(offlineSwitch)
 
-        let status = label("", font: .systemFont(ofSize: 13, weight: .medium), color: .secondaryLabelColor)
-        offlinePackStatusLabel = status
-
-        applySecondaryButtonStyle(offlinePackActionButton)
-        setSecondaryButtonTitle(offlinePackActionButton, "下载")
-        offlinePackActionButton.target = self
-        offlinePackActionButton.action = #selector(offlinePackActionClicked)
-
-        let rightControl = makeRightControlContainer(width: SettingsStyle.controlWidth)
-        let rightSpacer = NSView()
-        rightSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        rightControl.addArrangedSubview(rightSpacer)
-        rightControl.addArrangedSubview(status)
-        rightControl.addArrangedSubview(offlinePackActionButton)
-
-        card.addArrangedSubview(makeSettingsRow("英文语言包", control: rightControl))
+        let card = makeCard(header: headerRow)
+        card.setCustomSpacing(0, after: headerRow)
         return card
     }
 
@@ -785,7 +794,8 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
         settingsDocument.setFrameSize(NSSize(width: SettingsStyle.windowWidth, height: contentHeight))
         let screenFrame = (window.screen ?? NSScreen.main)?.visibleFrame
         let idealHeight = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: SettingsStyle.windowWidth, height: contentHeight)).height
-        let targetHeight = min(idealHeight, screenFrame.map { $0.height - 24 } ?? idealHeight)
+        let maxHeight = min(SettingsStyle.maxWindowHeight, screenFrame.map { $0.height - 24 } ?? SettingsStyle.maxWindowHeight)
+        let targetHeight = min(idealHeight, maxHeight)
         var frame = window.frame
         guard abs(frame.height - targetHeight) > 0.5 else { return }
         frame.origin.y += frame.height - targetHeight
@@ -942,18 +952,21 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
         case .installed:
             offlinePackStatusLabel?.stringValue = "● 已就绪"
             offlinePackStatusLabel?.textColor = .systemGreen
-            setSecondaryButtonTitle(offlinePackActionButton, "系统语言")
-            offlinePackActionButton.isEnabled = true
+            offlinePackActionButton.isHidden = true
+            offlineAccelerationSwitch?.isHidden = false
+            offlineAccelerationSwitch?.isOn = AppleTranslationEngine.isOfflineAccelerationEnabled
         case .downloading:
             offlinePackStatusLabel?.stringValue = "● 下载中…"
             offlinePackStatusLabel?.textColor = .secondaryLabelColor
-            setSecondaryButtonTitle(offlinePackActionButton, "下载中…")
-            offlinePackActionButton.isEnabled = false
+            offlinePackActionButton.isHidden = true
+            offlineAccelerationSwitch?.isHidden = true
         case .notInstalled:
             offlinePackStatusLabel?.stringValue = "● 未下载"
             offlinePackStatusLabel?.textColor = .secondaryLabelColor
             setSecondaryButtonTitle(offlinePackActionButton, "下载")
+            offlinePackActionButton.isHidden = false
             offlinePackActionButton.isEnabled = true
+            offlineAccelerationSwitch?.isHidden = true
         case .unsupportedOS:
             break
         }
@@ -1104,6 +1117,11 @@ final class MainWindowController: NSObject, NSTextFieldDelegate {
         updateAPIExpandedState()
         refreshStatus()
         updateWindowHeight(animated: true)
+        if isApiDetailsExpanded, let details = apiDetailsContainer {
+            DispatchQueue.main.async {
+                details.scrollToVisible(details.bounds)
+            }
+        }
     }
 
     // MARK: - 更新检查
