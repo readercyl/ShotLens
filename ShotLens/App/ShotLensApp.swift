@@ -28,6 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static let legacyDefaultsSuiteName = "com.qingcheng.shotlens"
     private static let legacyDefaultsMigrationKey = "ShotLens_DidMigrateLegacyDefaults"
+    private static let releaseDefaultsSuiteName = "com.qingcheng.shotlens.mac"
+    private static let devReleaseDefaultsSeededKey = "ShotLens_DevDidSeedFromRelease"
 
     private var statusItem: NSStatusItem?
     private var hotKeyRef: EventHotKeyRef?
@@ -50,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     static func main() {
         migrateLegacyDefaultsIfNeeded()
+        seedDevelopmentDefaultsFromReleaseIfNeeded()
         let app = NSApplication.shared
         let delegate = AppDelegate()
         retainedDelegate = delegate
@@ -68,6 +71,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             defaults.set(value, forKey: key)
         }
         defaults.set(true, forKey: legacyDefaultsMigrationKey)
+    }
+
+    /// 开发版首次启动时只读复制正式版的 API 地址、模型与快捷键到开发版独立配置，
+    /// 绝不写回或修改正式版任何配置，也不改变开发版独立的 Dock/菜单栏/开机启动策略。
+    private static func seedDevelopmentDefaultsFromReleaseIfNeeded() {
+        guard Bundle.main.bundleIdentifier == "com.qingcheng.shotlens.mac.development" else { return }
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: devReleaseDefaultsSeededKey),
+              let releaseDefaults = UserDefaults(suiteName: releaseDefaultsSuiteName) else { return }
+
+        let keysToInherit = [
+            TranslationSettings.apiEndpointKey,
+            TranslationSettings.modelKey,
+            "ShotLens_GlobalHotKey"
+        ]
+        var copiedAny = false
+        for key in keysToInherit {
+            let existingString = (defaults.string(forKey: key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if defaults.object(forKey: key) == nil || (key != "ShotLens_GlobalHotKey" && existingString.isEmpty),
+               let releaseValue = releaseDefaults.object(forKey: key) {
+                defaults.set(releaseValue, forKey: key)
+                copiedAny = true
+            }
+        }
+        if copiedAny {
+            defaults.set(true, forKey: devReleaseDefaultsSeededKey)
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

@@ -20,9 +20,12 @@ enum SecretKeychainAccess {
 }
 
 private final class KeychainTranslationSecretStore: TranslationSecretStore {
+    private let isDevelopmentBuild = Bundle.main.bundleIdentifier == "com.qingcheng.shotlens.mac.development"
+    private let releaseService = "com.qingcheng.shotlens.mac"
     private let service = Bundle.main.bundleIdentifier == "com.qingcheng.shotlens.mac.development" ? "com.qingcheng.shotlens.mac.development" : "com.qingcheng.shotlens.mac"
     private let account = "translation-api-key"
     private static let accessMigrationKey = "ShotLens_KeychainAllowsAnyApplication"
+    private static let devKeySeededKey = "ShotLens_DevDidSeedKeyFromRelease"
 
     func load() throws -> String? {
         var query = baseQuery
@@ -30,11 +33,40 @@ private final class KeychainTranslationSecretStore: TranslationSecretStore {
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
+        if status == errSecItemNotFound {
+            return seedFromReleaseKeychainIfNeeded()
+        }
         guard status == errSecSuccess else { throw TranslationSecretStoreError.keychain(status) }
         guard let data = result as? Data else { return nil }
         widenAccessIfNeeded(storedData: data)
         return String(data: data, encoding: .utf8)
+    }
+
+    /// 开发版尚未保存独立 Key 时，只读读取一次正式版钥匙串条目并拷贝到开发版独立条目中，
+    /// 绝不修改或删除正式版钥匙串条目。
+    private func seedFromReleaseKeychainIfNeeded() -> String? {
+        guard isDevelopmentBuild else { return nil }
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: Self.devKeySeededKey) else { return nil }
+
+        let releaseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: releaseService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(releaseQuery as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let key = String(data: data, encoding: .utf8),
+              !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        _ = try? addItem(with: data)
+        defaults.set(true, forKey: Self.devKeySeededKey)
+        return key
     }
 
     func save(_ value: String) throws {
@@ -51,6 +83,10 @@ private final class KeychainTranslationSecretStore: TranslationSecretStore {
     }
 
     func clear() throws {
+        if isDevelopmentBuild {
+            UserDefaults.standard.set(true, forKey: Self.devKeySeededKey)
+            UserDefaults.standard.set(true, forKey: "ShotLens_DevDidSeedFromRelease")
+        }
         let status = SecItemDelete(baseQuery as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw TranslationSecretStoreError.keychain(status)
