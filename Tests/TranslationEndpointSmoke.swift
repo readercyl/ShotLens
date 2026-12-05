@@ -157,6 +157,9 @@ struct TranslationEndpointSmoke {
         try await assertAdversarialNumericAndParsingEdgeCases()
         try await assertZeroSlotLengthTruncationStillSplitsRecovery()
         try await assertTransportFailureDoesNotCascadeIntoStage2FanOut()
+        try await assertAcronymsBrandsAndMixedChinesePassWithoutFalseRetry()
+        try await assertShoutingUIButtonsAndUntranslatedMixedProseStillRetry()
+        try await assertUnlistedProperNamePassesAfterConsistentRecovery()
 
         print("Translation endpoint smoke test passed.")
     }
@@ -1692,6 +1695,145 @@ struct TranslationEndpointSmoke {
             guard MockOpenAIProtocol.requestBodies.count == 3 else {
                 throw TestFailure("Expected 429 failure to stop at 3 bounded requests without Stage 2 fan-out, got \(MockOpenAIProtocol.requestBodies.count)")
             }
+        }
+    }
+
+    private static func assertAcronymsBrandsAndMixedChinesePassWithoutFalseRetry() async throws {
+        MockOpenAIProtocol.reset()
+        let inputs = [
+            "API",
+            "HTTP/2",
+            "USB-C",
+            "Claude Code",
+            "GitHub Actions",
+            "DeepSeek API 密钥",
+            "使用 ShotLens 截图",
+            "user@example.com",
+            "~/Library/Logs"
+        ]
+        let response = inputs.enumerated().map { "\($0.offset)\t\($0.element)" }.joined(separator: "\n")
+        MockOpenAIProtocol.assistantContent = response
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        // 超过 8 条会触发 2 路并发，按实际请求 JSON 中的 user content 原样回传各槽位
+        MockOpenAIProtocol.responseByBodyMatcher = { body in
+            guard let data = body.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let messages = json["messages"] as? [[String: Any]],
+                  let userContent = messages.last?["content"] as? String else {
+                return response
+            }
+            return userContent
+        }
+        let result = try await translator.translate(inputs, from: "auto", to: "zh-Hans")
+        guard result == inputs, MockOpenAIProtocol.requestBodies.count == 2 else {
+            throw TestFailure("Expected acronyms, brand phrases, paths, emails, and Chinese+brand labels to pass in primary pass without recovery retries, requests=\(MockOpenAIProtocol.requestBodies.count), got=\(result)")
+        }
+    }
+
+    private static func assertShoutingUIButtonsAndUntranslatedMixedProseStillRetry() async throws {
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+
+        // 全大写常见 UI 按钮词（如 SAVE / SETTINGS）必须仍被判为未翻译并重试
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContentQueue = ["SAVE", "保存"]
+        let saveResult = try await translator.translate(["SAVE"], from: "en", to: "zh-Hans")
+        guard saveResult == ["保存"], MockOpenAIProtocol.requestBodies.count == 2 else {
+            throw TestFailure("All-caps ordinary UI word SAVE must retry instead of passing as acronym, got=\(saveResult), requests=\(MockOpenAIProtocol.requestBodies.count)")
+        }
+
+        // 含 UI 动词的品牌短语（Open GitHub）必须仍被判为未翻译并重试
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContentQueue = ["Open GitHub", "打开 GitHub"]
+        let openResult = try await translator.translate(["Open GitHub"], from: "en", to: "zh-Hans")
+        guard openResult == ["打开 GitHub"], MockOpenAIProtocol.requestBodies.count == 2 else {
+            throw TestFailure("Action phrase 'Open GitHub' must still be translated, got=\(openResult), requests=\(MockOpenAIProtocol.requestBodies.count)")
+        }
+
+        // 中英混排里含未翻英文正文（保留中文 English）必须仍被拒绝并重试
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.assistantContentQueue = ["保留中文 English", "保留中文 英语"]
+        let mixedResult = try await translator.translate(["保留中文 English"], from: "auto", to: "zh-Hans")
+        guard mixedResult == ["保留中文 英语"], MockOpenAIProtocol.requestBodies.count == 2 else {
+            throw TestFailure("Mixed Chinese + untranslated ordinary English word must retry, got=\(mixedResult), requests=\(MockOpenAIProtocol.requestBodies.count)")
+        }
+
+        // 含非 ASCII 外语字母的中外混排（韩文/俄文+汉字）绝不能误判为“已是中文”直接放行
+        for (mixedForeign, translated) in [
+            ("韓國 경제 뉴스", "韩国经济新闻"),
+            ("俄语：Привет мир", "俄语：你好世界"),
+            ("中文 API 설정을 확인하세요", "中文 API 请检查设置")
+        ] {
+            MockOpenAIProtocol.reset()
+            MockOpenAIProtocol.assistantContentQueue = [mixedForeign, translated]
+            let res = try await translator.translate([mixedForeign], from: "auto", to: "zh-Hans")
+            guard res == [translated], MockOpenAIProtocol.requestBodies.count == 2 else {
+                throw TestFailure("Mixed Han + non-ASCII foreign '\(mixedForeign)' must retry instead of passing verbatim, got=\(res), requests=\(MockOpenAIProtocol.requestBodies.count)")
+            }
+        }
+
+        // 5 字母全大写 UI 词、带标点全大写 UI 词、多词全大写短语与含品牌/缩写的可翻译 UI/报错短语必须仍重试
+        for (source, translated) in [
+            ("CLOSE", "关闭"),
+            ("ERROR", "错误"),
+            ("SAVE.", "保存。"),
+            ("LOG IN", "登录"),
+            ("API Key Required", "需要 API 密钥"),
+            ("Export PDF", "导出 PDF"),
+            ("Apple Privacy Policy", "Apple 隐私政策"),
+            ("24h Weather Forecast", "24小时天气预报"),
+            ("PRIVACY POLICY", "隐私政策")
+        ] {
+            MockOpenAIProtocol.reset()
+            MockOpenAIProtocol.assistantContentQueue = [source, translated]
+            let res = try await translator.translate([source], from: "en", to: "zh-Hans")
+            guard res == [translated], MockOpenAIProtocol.requestBodies.count == 2 else {
+                throw TestFailure("Translatable UI/error phrase '\(source)' must still retry when echoed verbatim, got=\(res), requests=\(MockOpenAIProtocol.requestBodies.count)")
+            }
+        }
+
+        // Stage 1 批量恢复（因限流/截断触发，多条同时恢复）中，常见 2 词 Title-Case 标题（Dark Mode / Billing History）绝不跳过校验
+        MockOpenAIProtocol.reset()
+        MockOpenAIProtocol.statusCodeQueue = [502, 200, 200, 200]
+        MockOpenAIProtocol.assistantContentQueue = [
+            "upstream 502",
+            "0\tDark Mode\n1\tBilling History",
+            "深色模式",
+            "账单记录"
+        ]
+        let stage1Res = try await translator.translate(["Dark Mode", "Billing History"], from: "en", to: "zh-Hans")
+        guard stage1Res == ["深色模式", "账单记录"] else {
+            throw TestFailure("Stage 1 batch recovery must not allow ordinary UI headings to pass untranslated, got=\(stage1Res)")
+        }
+    }
+
+    private static func assertUnlistedProperNamePassesAfterConsistentRecovery() async throws {
+        MockOpenAIProtocol.reset()
+        // 未入白名单的 2 词专名（如人名 "John Carmack"）：首轮复检一次，恢复轮模型再次一致原样保留时直接放行而不导致残缺失败。
+        MockOpenAIProtocol.assistantContentQueue = [
+            "0\tJohn Carmack\n1\t这是一段普通说明。",
+            "John Carmack"
+        ]
+        let translator = LLMTranslator(settings: TranslationSettings(
+            apiEndpoint: "https://shotlens-test.local/v1",
+            apiKey: "test-key",
+            model: "test-model"
+        ))
+        let result = try await translator.translate(
+            ["John Carmack", "This is a normal description."],
+            from: "en",
+            to: "zh-Hans"
+        )
+        guard result == ["John Carmack", "这是一段普通说明。"],
+              MockOpenAIProtocol.requestBodies.count == 2 else {
+            throw TestFailure("Expected unlisted Title-Case proper name consistently preserved on recovery to succeed cleanly, got=\(result), requests=\(MockOpenAIProtocol.requestBodies.count)")
         }
     }
 

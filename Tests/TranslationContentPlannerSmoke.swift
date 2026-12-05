@@ -22,6 +22,7 @@ struct TranslationContentPlannerSmoke {
         try assertNearbyBadgeStaysIndependent()
         try assertWrappedProseWithDigitLineStartMergesIntoOneParagraph()
         try assertHeadingsMetricsAndNumberedListsStaySeparate()
+        try assertDescenderlessTailLineMergesWithoutMergingNextParagraph()
         print("Translation content planner smoke test passed.")
     }
 
@@ -273,6 +274,58 @@ struct TranslationContentPlannerSmoke {
             "2. Run the automated verification test suite now"
         ] else {
             throw TestFailure("Headings, metrics, or numbered list items must not merge together: \(grouped.map(\.text))")
+        }
+    }
+
+    private static func assertDescenderlessTailLineMergesWithoutMergingNextParagraph() throws {
+        // 复现 Vision OCR 对无下伸字母（g/p/q/y）行紧贴裁框导致行高偏矮（21px vs 28px）且行距比 > 0.95 的真实场景：
+        // "did the work" 与 "ahead of time." 必须合并，而下一段段间距更大的段落必须保持独立。
+        let grouped = SemanticTextGrouper.merge([
+            block("You probably remember Y2K. The world worried computers would fail when the clock hit", x: 30, y: 10, width: 880, height: 28),
+            block("2000. Then midnight came and almost nothing happened, because engineers did the work", x: 30, y: 54, width: 860, height: 21),
+            block("ahead of time.", x: 30, y: 98, width: 165, height: 21),
+            block("Encryption has had an analogous version since the mid-1990s: Y2Q, the date at which", x: 30, y: 170, width: 880, height: 28),
+            block("quantum computers are able to break the asymmetric encryption.", x: 30, y: 214, width: 650, height: 28)
+        ])
+        guard grouped.map(\.text) == [
+            "You probably remember Y2K. The world worried computers would fail when the clock hit 2000. Then midnight came and almost nothing happened, because engineers did the work ahead of time.",
+            "Encryption has had an analogous version since the mid-1990s: Y2Q, the date at which quantum computers are able to break the asymmetric encryption."
+        ] else {
+            throw TestFailure("Descenderless tail line must merge into paragraph without absorbing next paragraph: \(grouped.map(\.text))")
+        }
+
+        // 即使仅局部框选两行无下伸字母续句，也必须合并为同一语义块。
+        let twoLineOnly = SemanticTextGrouper.merge([
+            block("because engineers did the work", x: 30, y: 54, width: 320, height: 21),
+            block("ahead of time.", x: 30, y: 98, width: 165, height: 21)
+        ])
+        guard twoLineOnly.map(\.text) == ["because engineers did the work ahead of time."] else {
+            throw TestFailure("Standalone two-line descenderless continuation must merge cleanly: \(twoLineOnly.map(\.text))")
+        }
+
+        // 对抗回归：H3 标题+正文、长指标标题+数字、以及句末带句号的独立段落+小写开头新段（如 macOS...）绝不能误合并。
+        let headingAndBody = SemanticTextGrouper.merge([
+            block("How Quantum Computers Break Encryption", x: 30, y: 10, width: 420, height: 34),
+            block("Encryption has had an analogous version since the 1990s.", x: 30, y: 66, width: 520, height: 24)
+        ])
+        guard headingAndBody.count == 2 else {
+            throw TestFailure("H3 heading above body text must stay separate: \(headingAndBody.map(\.text))")
+        }
+
+        let metricHeading = SemanticTextGrouper.merge([
+            block("Monthly Active Developers", x: 30, y: 10, width: 340, height: 32),
+            block("1,234 active", x: 30, y: 56, width: 160, height: 22)
+        ])
+        guard metricHeading.count == 2 else {
+            throw TestFailure("Metric heading and value must stay separate: \(metricHeading.map(\.text))")
+        }
+
+        let separateLowercaseParagraph = SemanticTextGrouper.merge([
+            block("First paragraph ends completely here.", x: 30, y: 10, width: 460, height: 28),
+            block("macOS 26.4 adds native low-latency translation.", x: 30, y: 72, width: 480, height: 28)
+        ])
+        guard separateLowercaseParagraph.count == 2 else {
+            throw TestFailure("Separate paragraph starting lowercase after period + paragraph gap must stay separate: \(separateLowercaseParagraph.map(\.text))")
         }
     }
 

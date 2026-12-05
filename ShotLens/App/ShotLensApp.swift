@@ -14,6 +14,222 @@ private struct PreOCRContext: Sendable {
     let expandedPixelRect: CGRect
 }
 
+/// 仅在预 OCR 未命中或手动重新识别时按需裁剪外围上下文图像，
+/// 让 100% 命中 `preocr_hit` 的常规松手路径跳过整张扩展区域位图重绘。
+private final class LazyOCRCaptureBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let frozenSnapshot: FrozenScreenshot
+    private let captureSelection: CGRect
+    private let userSelection: CGRect
+    let displayUserSelectionOrigin: CGPoint
+    private var cached: CapturedScreenshot?
+
+    init(
+        frozenSnapshot: FrozenScreenshot,
+        captureSelection: CGRect,
+        userSelection: CGRect,
+        displayUserSelectionOrigin: CGPoint
+    ) {
+        self.frozenSnapshot = frozenSnapshot
+        self.captureSelection = captureSelection
+        self.userSelection = userSelection
+        self.displayUserSelectionOrigin = displayUserSelectionOrigin
+    }
+
+    func resolve() throws -> CapturedScreenshot? {
+        if let existing = lock.withLock({ cached }) {
+            return existing
+        }
+        let cropped = try ScreenshotCapture().crop(
+            frozenSnapshot: frozenSnapshot,
+            selection: captureSelection,
+            userSelection: userSelection,
+            writesPNG: false,
+            normalizesImage: false
+        )
+        lock.withLock { cached = cropped }
+        return cropped
+    }
+}
+
+/// 拖拽框选期纯本地端侧预翻译协调器：
+/// 利用冻屏后 preOCR 完成（~55ms）到用户松手（平均 2–5s）之间的空闲窗口，
+/// 按“实时拖拽选区优先 → 光标邻近语义块次之”的顺序在 Apple ANE 上逐块微批预翻译并写入纯内存 LRU 缓存。
+/// 松手或取消时同步置停，绝不阻塞主流程、绝不上传云端、绝不落盘。
+private final class DragPreTranslationCoordinator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    private var latestSelectionRect: CGRect?
+    private var selectionRevision = 0
+    private var workerTask: Task<Void, Never>?
+    private var pretranslatedCount = 0
+
+    private let frozenSnapshot: FrozenScreenshot
+    private let initialMousePixelPoint: CGPoint
+    private let preOCRTask: Task<[TextBlock]?, Never>
+    private let maxBlocksPerCapture = 14
+    private let maxCharactersPerCapture = 3_500
+
+    init(
+        frozenSnapshot: FrozenScreenshot,
+        initialMouseLocation: CGPoint,
+        preOCRTask: Task<[TextBlock]?, Never>
+    ) {
+        self.frozenSnapshot = frozenSnapshot
+        let scaleX = CGFloat(frozenSnapshot.image.width) / max(frozenSnapshot.screenRect.width, 1)
+        let scaleY = CGFloat(frozenSnapshot.image.height) / max(frozenSnapshot.screenRect.height, 1)
+        self.initialMousePixelPoint = CGPoint(
+            x: (initialMouseLocation.x - frozenSnapshot.screenRect.minX) * scaleX,
+            y: (frozenSnapshot.screenRect.maxY - initialMouseLocation.y) * scaleY
+        )
+        self.preOCRTask = preOCRTask
+    }
+
+    func start() {
+        guard AppleTranslationEngine.isOfflineAccelerationEnabled,
+              AppleTranslationEngine.isPlatformSupported,
+              AppleTranslationEngine.shared.hasAnyInstalledPackCached else { return }
+        if #available(macOS 26.0, *) {
+            lock.withLock {
+                guard !stopped, workerTask == nil else { return }
+                workerTask = Task.detached(priority: .utility) { [weak self] in
+                    await self?.run()
+                }
+            }
+        }
+    }
+
+    func updateSelection(_ screenRect: CGRect) {
+        lock.withLock {
+            guard !stopped else { return }
+            latestSelectionRect = screenRect
+            selectionRevision += 1
+        }
+    }
+
+    @discardableResult
+    func stop() -> Int {
+        let (task, count): (Task<Void, Never>?, Int) = lock.withLock {
+            stopped = true
+            let t = workerTask
+            workerTask = nil
+            return (t, pretranslatedCount)
+        }
+        task?.cancel()
+        return count
+    }
+
+    private func isActive() -> Bool {
+        lock.withLock { !stopped }
+    }
+
+    private func currentSelectionSnapshot() -> (rect: CGRect?, revision: Int) {
+        lock.withLock { (latestSelectionRect, selectionRevision) }
+    }
+
+    private func addPretranslated(_ delta: Int) {
+        guard delta > 0 else { return }
+        lock.withLock { pretranslatedCount += delta }
+    }
+
+    private func run() async {
+        guard let fullBlocks = await preOCRTask.value, !fullBlocks.isEmpty else { return }
+        guard isActive(), !Task.isCancelled else { return }
+
+        let screenGroups = SemanticTextGrouper.merge(fullBlocks)
+        guard !screenGroups.isEmpty else { return }
+
+        let cursorPoint = initialMousePixelPoint
+        let proximityTexts: [String] = {
+            let sorted = screenGroups.sorted { lhs, rhs in
+                Self.squaredDistance(from: cursorPoint, to: lhs.boundingBox)
+                    < Self.squaredDistance(from: cursorPoint, to: rhs.boundingBox)
+            }
+            var result: [String] = []
+            var totalChars = 0
+            for group in sorted {
+                let text = group.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                if result.count >= maxBlocksPerCapture || totalChars + text.count > maxCharactersPerCapture {
+                    break
+                }
+                result.append(text)
+                totalChars += text.count
+            }
+            return result
+        }()
+
+        var lastHandledRevision = -1
+        var proximityDone = false
+
+        while isActive() && !Task.isCancelled {
+            let selection = currentSelectionSnapshot()
+
+            // 优先 1：用户正在拖拽选框时，直接按与松手后一致的切片+分组逻辑预翻译框内语义块。
+            if let _ = selection.rect, selection.revision != lastHandledRevision {
+                try? await Task.sleep(nanoseconds: 70_000_000)
+                guard isActive(), !Task.isCancelled else { break }
+                let fresh = currentSelectionSnapshot()
+                let handledRev = fresh.revision
+                lastHandledRevision = handledRev
+                if let dragRect = fresh.rect,
+                   let pixelRect = SelectionGeometry.cropPixelRect(for: dragRect, in: frozenSnapshot) {
+                    let selected = SelectionGeometry.selectedBlocks(from: fullBlocks, in: pixelRect)
+                    let dragGroups = SemanticTextGrouper.merge(selected)
+                    var dragTexts: [String] = []
+                    var totalChars = 0
+                    for group in dragGroups {
+                        let text = group.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !text.isEmpty else { continue }
+                        if dragTexts.count >= maxBlocksPerCapture || totalChars + text.count > maxCharactersPerCapture {
+                            break
+                        }
+                        dragTexts.append(text)
+                        totalChars += text.count
+                    }
+                    if !dragTexts.isEmpty {
+                        let count = await AppleTranslationEngine.shared.pretranslateSpeculatively(
+                            dragTexts,
+                            shouldContinue: { [weak self] in
+                                guard let self else { return false }
+                                return self.isActive() && self.currentSelectionSnapshot().revision == handledRev
+                            }
+                        )
+                        addPretranslated(count)
+                    }
+                    continue
+                }
+            }
+
+            // 优先 2：尚未开始拖框或框内已预翻完时，按光标邻近度成批预翻译（保留完整文档级语种先验）。
+            if !proximityDone && !proximityTexts.isEmpty {
+                let revAtStart = selection.revision
+                let count = await AppleTranslationEngine.shared.pretranslateSpeculatively(
+                    proximityTexts,
+                    shouldContinue: { [weak self] in
+                        guard let self else { return false }
+                        return self.isActive() && self.currentSelectionSnapshot().revision == revAtStart
+                    }
+                )
+                addPretranslated(count)
+                if currentSelectionSnapshot().revision == revAtStart {
+                    proximityDone = true
+                }
+                continue
+            }
+
+            // 等待后续拖拽更新或松手停止信号。
+            try? await Task.sleep(nanoseconds: 90_000_000)
+        }
+    }
+
+    private static func squaredDistance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return dx * dx + dy * dy
+    }
+}
+
 @main
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -41,8 +257,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isProcessing = false
     private var activeFlowTask: Task<Void, Never>?
     private var activeTranslationTask: Task<Void, Never>?
-    private var activeRefinementTask: Task<Void, Never>?
-    private var activeRefinementID: UUID?
     private var translationAttemptGate = PipelineAttemptGate()
     private var translationAttemptNumber = 0
     private var activeRun: ShotLensRunContext?
@@ -537,9 +751,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         var hasOfflineEngine = AppleTranslationEngine.isOfflineAccelerationEnabled
             && AppleTranslationEngine.shared.hasAnyInstalledPackCached
-        if !translationSettings.isLLMConfigured,
-           !hasOfflineEngine,
+        if !hasOfflineEngine,
            AppleTranslationEngine.isOfflineAccelerationEnabled,
+           AppleTranslationEngine.isPlatformSupported,
            !AppleTranslationEngine.shared.hasCheckedAvailabilityCached {
             hasOfflineEngine = await AppleTranslationEngine.shared.ensureAvailabilityChecked()
         }
@@ -589,18 +803,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 冻屏就绪瞬间：利用用户拖动框选（平均 ~2.4s）的空闲窗口，
         // 1) 在常驻 OCR 守护进程中纯本地预识别全屏文字（M4 约 50ms，绝不落盘、绝不上传）；
-        // 2) 若配置了云端 API，同步预热 TCP/TLS 连接池。
+        // 2) 若 Apple 离线包可用，接力按选区/光标邻近度在端侧 ANE 投机预翻译至纯内存缓存（零网络、零费用）；
+        // 3) 仅在离线不可用且已配置云端 API 时预热 TCP/TLS 连接池。
         let frozenImageForPreOCR = frozenSnapshot.image
         let preOCRTask = Task<[TextBlock]?, Never>(priority: .userInitiated) {
             try? await OCREngine().recognizeFastDirect(image: frozenImageForPreOCR)
         }
+        let dragPreTranslator = DragPreTranslationCoordinator(
+            frozenSnapshot: frozenSnapshot,
+            initialMouseLocation: targetMouseLocation,
+            preOCRTask: preOCRTask
+        )
+        dragPreTranslator.start()
         var preOCRTransferred = false
         defer {
+            _ = dragPreTranslator.stop()
             if !preOCRTransferred {
                 preOCRTask.cancel()
             }
         }
-        if translationSettings.isLLMConfigured {
+        if !hasOfflineEngine && translationSettings.isLLMConfigured {
             LLMConnectionPrewarmer.prewarm(settings: translationSettings)
         }
 
@@ -609,8 +831,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ShotLensLogger.event("selection_started", stage: "selection")
         let selectionOverlay = InProcessSelectionOverlay()
         activeSelectionOverlay = selectionOverlay
-        selection = await selectionOverlay.select(frozenScreenshot: frozenSnapshot)
+        selection = await selectionOverlay.select(
+            frozenScreenshot: frozenSnapshot,
+            onSelectionChanged: { rect in
+                dragPreTranslator.updateSelection(rect)
+            }
+        )
         activeSelectionOverlay = nil
+        let pretranslatedCount = dragPreTranslator.stop()
 
         guard let selection else {
             preOCRTask.cancel()
@@ -625,7 +853,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fields: [
                 "duration_ms": String(Int((ProcessInfo.processInfo.systemUptime - selectionStartedAt) * 1_000)),
                 "selection_width": String(Int(selection.width.rounded())),
-                "selection_height": String(Int(selection.height.rounded()))
+                "selection_height": String(Int(selection.height.rounded())),
+                "pretranslate_count": String(pretranslatedCount)
             ]
         )
 
@@ -634,30 +863,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for: selection,
             within: frozenSnapshot.screenRect
         )
-        let ocrCapture: CapturedScreenshot?
-        do {
-            ocrCapture = try capture.crop(
-                frozenSnapshot: frozenSnapshot,
-                selection: captureSelection,
-                userSelection: selection,
-                writesPNG: false
-            )
-        } catch {
-            presentPreOverlayFailure(.cropFailed, event: "ocr_crop_failed", error: error)
-            return false
-        }
-
-        guard let ocrCapture else {
-            presentPreOverlayFailure(.cropFailed, event: "ocr_crop_empty", error: nil)
-            return false
-        }
-
+        // 零拷贝裁剪显示图（跳过同步 CPU 全图重绘），外围 OCR 裁剪延迟到 preOCR 未命中时才按需执行。
         let displayCapture: CapturedScreenshot?
         do {
             displayCapture = try capture.crop(
                 frozenSnapshot: frozenSnapshot,
                 selection: selection,
-                writesPNG: false
+                writesPNG: false,
+                normalizesImage: false
             )
         } catch {
             displayCapture = nil
@@ -689,6 +902,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             captureRect: selection
         )
 
+        let ocrCaptureProvider = LazyOCRCaptureBox(
+            frozenSnapshot: frozenSnapshot,
+            captureSelection: captureSelection,
+            userSelection: selection,
+            displayUserSelectionOrigin: displayCapture.userSelectionRectInImage.origin
+        )
+
         let preOCRContext: PreOCRContext?
         if let displayPixelRect = SelectionGeometry.cropPixelRect(for: selection, in: frozenSnapshot),
            let expandedPixelRect = SelectionGeometry.cropPixelRect(for: captureSelection, in: frozenSnapshot) {
@@ -704,13 +924,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         return await showInteractiveOverlay(
-            ocrCapture: ocrCapture,
+            ocrCaptureProvider: ocrCaptureProvider,
             displayImage: displayCapture.image,
-            displayCropRectInOCR: CGRect(
-                x: ocrCapture.userSelectionRectInImage.minX - displayCapture.userSelectionRectInImage.minX,
-                y: ocrCapture.userSelectionRectInImage.minY - displayCapture.userSelectionRectInImage.minY,
-                width: CGFloat(displayCapture.image.width), height: CGFloat(displayCapture.image.height)
-            ),
             selection: displayCapture.screenRect,
             displayScale: displayScale,
             translationSettings: translationSettings,
@@ -738,9 +953,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func translate(
-        captured: CapturedScreenshot,
+        ocrCaptureProvider: LazyOCRCaptureBox,
         displayPixelSize: CGSize,
-        displayCropRectInOCR: CGRect,
         overlay: OverlayWindow?,
         settings: TranslationSettings,
         run: ShotLensRunContext,
@@ -756,8 +970,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         var textBlocks: [TextBlock] = []
         var selectedTextBlocks: [TextBlock] = []
-        var selectionRectForContext = captured.userSelectionRectInImage
-        var cropRectForDisplay = displayCropRectInOCR
+        var selectionRectForContext = CGRect.zero
+        var cropRectForDisplay = CGRect.zero
         var ocrMode = "daemon_fast"
 
         if let preOCRContext {
@@ -791,6 +1005,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if selectedTextBlocks.isEmpty {
+            let captured: CapturedScreenshot
+            do {
+                guard let resolved = try ocrCaptureProvider.resolve() else {
+                    finishTranslationAttempt(attemptID)
+                    ShotLensLogger.event("ocr_crop_empty", level: .error, stage: "crop", outcome: "failed")
+                    overlay?.onRetry = onReselect
+                    overlay?.setFailure(PipelineFailurePresentation.make(kind: .cropFailed))
+                    return
+                }
+                captured = resolved
+            } catch {
+                finishTranslationAttempt(attemptID)
+                ShotLensLogger.event("ocr_crop_failed", level: .error, stage: "crop", outcome: "failed", error: error)
+                overlay?.onRetry = onReselect
+                overlay?.setFailure(PipelineFailurePresentation.make(kind: .cropFailed))
+                return
+            }
+            selectionRectForContext = captured.userSelectionRectInImage
+            cropRectForDisplay = CGRect(
+                x: captured.userSelectionRectInImage.minX - ocrCaptureProvider.displayUserSelectionOrigin.x,
+                y: captured.userSelectionRectInImage.minY - ocrCaptureProvider.displayUserSelectionOrigin.y,
+                width: displayPixelSize.width,
+                height: displayPixelSize.height
+            )
             do {
                 let recognition = try await ocr.recognizeResult(image: captured.image)
                 textBlocks = recognition.blocks
@@ -897,7 +1135,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay: OverlayWindow?,
         settings: TranslationSettings,
         run: ShotLensRunContext,
-        existingTranslations: [String?]?
+        existingTranslations: [String?]?,
+        fallbackRenderedBlocks: [TranslatedBlock]? = nil
     ) {
         // 重新翻译：复用现有 OCR 和语义分组，仅重新调用翻译 API（若已配置云端 API 则直接走云端精译）。
         let retry = { [weak self, weak overlay] in
@@ -909,7 +1148,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 settings: settings,
                 run: run,
                 existingTranslations: existingTranslations,
-                preferCloudOnly: settings.isLLMConfigured
+                preferCloudOnly: settings.isLLMConfigured,
+                fallbackRenderedBlocks: fallbackRenderedBlocks
             )
         }
         overlay?.onRetry = retry
@@ -924,9 +1164,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         run: ShotLensRunContext,
         attemptID: UUID,
         existingTranslations: [String?]?,
-        preferCloudOnly: Bool = false
+        preferCloudOnly: Bool = false,
+        fallbackRenderedBlocks: [TranslatedBlock]? = nil
     ) async {
-        overlay?.setProcessing("正在翻译...")
+        overlay?.setProcessing(preferCloudOnly ? "正在云端精译..." : "正在翻译...")
 
         let sourceLang = "auto"
         let targetLang = "zh-Hans"
@@ -954,11 +1195,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let translationStartedAt = ProcessInfo.processInfo.systemUptime
         var translationEngineName = "llm_stream"
 
-        // 双轨 1：优先尝试 Apple 端侧离线极速引擎（macOS 15+ 且已装离线包）。
+        // 双轨 1：离线加速优先直出（macOS 15+ 且已装离线包；覆盖全部块时零云端请求、零中途跳字，
+        // 若用户同时配了 API，浮框重译按钮显式提示“大模型精译”供按需升级）。
         if !preferCloudOnly,
            AppleTranslationEngine.isOfflineAccelerationEnabled,
            AppleTranslationEngine.shared.hasAnyInstalledPackCached {
-            let localResult = await AppleTranslationEngine.shared.translateAvailable(
+            let localDetailed = await AppleTranslationEngine.shared.translateAvailableDetailed(
                 pendingTexts,
                 to: targetLang,
                 onProgress: { [weak overlay] partial in
@@ -983,66 +1225,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 finishTranslationAttempt(attemptID)
                 return
             }
-            if let localResult, localResult.completedCount > 0 {
+            if let localDetailed, localDetailed.batch.completedCount > 0 {
+                let localResult = localDetailed.batch
                 for (offset, index) in pendingIndexes.enumerated() where offset < localResult.translations.count {
                     if let value = localResult.translations[offset] {
                         mergedTranslations[index] = value
                     }
                 }
                 let localCompleted = mergedTranslations.compactMap { $0 }.count
-                if localCompleted == texts.count,
-                   let localBlocks = contentPlan.applyingAvailable(mergedTranslations) {
-                    finishTranslationAttempt(attemptID)
-                    let engineTag = settings.isLLMConfigured ? "dual_local_first" : "apple_local"
-                    configureTranslationRetry(
-                        contentPlan: contentPlan,
-                        contextTexts: contextTexts,
-                        overlay: overlay,
-                        settings: settings,
-                        run: run,
-                        existingTranslations: nil
-                    )
-                    let renderDuration = overlay?.setTranslatedBlocks(
-                        localBlocks,
-                        completedCount: localCompleted,
-                        totalCount: texts.count
-                    ) ?? 0
-                    let transMs = max(0, Int((ProcessInfo.processInfo.systemUptime - translationStartedAt) * 1_000))
-                    let firstMs = renderedPartial.firstRenderUptime.map {
-                        max(0, Int(($0 - translationStartedAt) * 1_000))
-                    } ?? transMs
-                    ShotLensLogger.event(
-                        "translation_completed",
-                        stage: "translation",
-                        outcome: "success",
-                        fields: [
-                            "provider": "Apple 离线翻译",
-                            "translation_engine": engineTag,
-                            "completed_count": String(localCompleted),
-                            "total_count": String(texts.count),
-                            "duration_ms": String(transMs),
-                            "first_result_ms": String(firstMs),
-                            "total_duration_ms": String(run.elapsedMilliseconds()),
-                            "render_mode": "complete",
-                            "overflow_count": "0",
-                            "render_duration_ms": String(renderDuration)
-                        ]
-                    )
+                let cacheHitTag: String = {
+                    if localDetailed.cacheHitCount == 0 { return "none" }
+                    return localDetailed.translatedCount == 0 ? "pretranslate_full" : "pretranslate_partial"
+                }()
+                let pretranslateHitSummary = "\(localDetailed.cacheHitCount)/\(pendingTexts.count)"
 
-                    // 若用户同时配置了云端 LLM API，后台静默流式精译并在有改进时无闪烁原地升级。
-                    if settings.isLLMConfigured {
-                        startSilentCloudRefinement(
+                // 离线全部完成，或纯离线用户（未配 API）已有译文时直接收口：
+                // 纯离线用户遇到极少数未装语种/特殊符号块原样保底，绝不掉进云端报“API 未配置”。
+                let shouldFinishOfflineOnly = localCompleted == texts.count || !settings.isLLMConfigured
+                if shouldFinishOfflineOnly {
+                    let isPartialOffline = localCompleted < texts.count
+                    if isPartialOffline {
+                        for index in texts.indices where mergedTranslations[index] == nil {
+                            mergedTranslations[index] = texts[index]
+                        }
+                    }
+                    if let localBlocks = contentPlan.applyingAvailable(mergedTranslations) {
+                        finishTranslationAttempt(attemptID)
+                        let engineTag = localDetailed.translatedCount == 0 && localDetailed.cacheHitCount > 0
+                            ? "apple_pretranslate_hit"
+                            : "apple_local"
+                        overlay?.setRetranslateHint(settings.isLLMConfigured ? "大模型精译" : "重新翻译")
+                        configureTranslationRetry(
                             contentPlan: contentPlan,
                             contextTexts: contextTexts,
                             overlay: overlay,
                             settings: settings,
-                            run: run
+                            run: run,
+                            existingTranslations: nil,
+                            fallbackRenderedBlocks: localBlocks
                         )
+                        let renderDuration = overlay?.setTranslatedBlocks(
+                            localBlocks,
+                            completedCount: localCompleted,
+                            totalCount: texts.count
+                        ) ?? 0
+                        let transMs = max(0, Int((ProcessInfo.processInfo.systemUptime - translationStartedAt) * 1_000))
+                        let firstMs = renderedPartial.firstRenderUptime.map {
+                            max(0, Int(($0 - translationStartedAt) * 1_000))
+                        } ?? transMs
+                        ShotLensLogger.event(
+                            "translation_completed",
+                            stage: "translation",
+                            outcome: isPartialOffline ? "partial" : "success",
+                            fields: [
+                                "provider": "Apple 离线翻译",
+                                "translation_engine": engineTag,
+                                "cache_hit": cacheHitTag,
+                                "pretranslate_hit": pretranslateHitSummary,
+                                "completed_count": String(localCompleted),
+                                "total_count": String(texts.count),
+                                "duration_ms": String(transMs),
+                                "first_result_ms": String(firstMs),
+                                "total_duration_ms": String(run.elapsedMilliseconds()),
+                                "render_mode": isPartialOffline ? "partial" : "complete",
+                                "overflow_count": "0",
+                                "render_duration_ms": String(renderDuration)
+                            ]
+                        )
+                        return
                     }
-                    return
                 }
 
-                // 仅部分语种命中离线包：先展示已完成块，剩余未翻语种继续走云端流式补齐。
+                // 仅部分语种命中离线包且已配置云端 API：先展示已完成块，剩余未装语种继续走云端流式补齐。
                 if let partialBlocks = contentPlan.applyingAvailable(mergedTranslations), !partialBlocks.isEmpty {
                     renderedPartial.value = true
                     if renderedPartial.firstRenderUptime == nil {
@@ -1057,10 +1311,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 pendingIndexes = texts.indices.filter { mergedTranslations[$0] == nil }
                 pendingTexts = pendingIndexes.map { texts[$0] }
                 translationEngineName = "dual_mixed"
+            } else if !settings.isLLMConfigured {
+                // 纯离线用户框选了本机未安装语言包的外语：明确引导而非继续调用未配置的云端 API。
+                finishTranslationAttempt(attemptID)
+                let presentation = PipelineFailurePresentation.make(kind: .apiNotConfigured)
+                ShotLensLogger.event("translation_offline_pack_missing", level: .warning, stage: "translation", outcome: "failed")
+                overlay?.onRetry = { [weak self, weak overlay] in
+                    overlay?.requestDismiss()
+                    self?.openMainWindow()
+                    self?.mainWindowController.showPipelineFailure(presentation)
+                }
+                overlay?.setFailure(presentation)
+                return
             }
         }
 
-        // 双轨 2：云端流式大模型翻译（覆盖未装离线包、macOS 14、不支持语种及用户手动重译）。
+        // 双轨 2：云端流式大模型翻译（覆盖未装离线包、macOS 14、不支持语种及用户主动点击“大模型精译/重新翻译”）。
+        overlay?.setRetranslateHint("重新翻译")
         let provider = TranslationProviderFactory.create(with: settings)
         ShotLensLogger.event(
             "translation_started",
@@ -1129,13 +1396,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                    !fallbackBlocks.isEmpty {
                     finishTranslationAttempt(attemptID)
                     let isPartial = completedCount < texts.count
+                    if !isPartial {
+                        overlay?.setRetranslateHint(settings.isLLMConfigured ? "大模型精译" : "重新翻译")
+                    }
                     configureTranslationRetry(
                         contentPlan: contentPlan,
                         contextTexts: contextTexts,
                         overlay: overlay,
                         settings: settings,
                         run: run,
-                        existingTranslations: isPartial ? mergedTranslations : nil
+                        existingTranslations: isPartial ? mergedTranslations : nil,
+                        fallbackRenderedBlocks: isPartial ? nil : fallbackBlocks
                     )
                     let renderDuration = overlay?.setTranslatedBlocks(
                         fallbackBlocks,
@@ -1185,10 +1456,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.mainWindowController.showPipelineFailure(presentation)
                 }
             }
-            // 已经渲染在屏幕上的部分译文不能在失败时被抹掉
+            // 若是在“大模型精译”升级过程中云端失败，且之前已有可用的离线译文，恢复保留离线译文不让画面变空；
+            // 已经渲染在屏幕上的部分译文同样不能被抹掉。
+            var keepsExisting = renderedPartial.value || mergedTranslations.contains { $0 != nil }
+            if !keepsExisting, let fallbackRenderedBlocks, !fallbackRenderedBlocks.isEmpty {
+                overlay?.setRetranslateHint(settings.isLLMConfigured ? "大模型精译" : "重新翻译")
+                overlay?.setTranslationProgress(
+                    fallbackRenderedBlocks,
+                    completedCount: fallbackRenderedBlocks.count,
+                    totalCount: texts.count
+                )
+                keepsExisting = true
+            }
             overlay?.setFailure(
                 presentation,
-                keepsCurrentTranslation: renderedPartial.value || mergedTranslations.contains { $0 != nil }
+                keepsCurrentTranslation: keepsExisting
             )
             return
         }
@@ -1284,68 +1566,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func startSilentCloudRefinement(
-        contentPlan: TranslationContentPlan,
-        contextTexts: [String],
-        overlay: OverlayWindow?,
-        settings: TranslationSettings,
-        run: ShotLensRunContext
-    ) {
-        activeRefinementTask?.cancel()
-        let refinementID = UUID()
-        activeRefinementID = refinementID
-        let provider = TranslationProviderFactory.create(with: settings)
-        let texts = contentPlan.sourceTexts
-        activeRefinementTask = Task { [weak self, weak overlay] in
-            guard let self else { return }
-            defer {
-                if self.activeRefinementID == refinementID {
-                    self.activeRefinementTask = nil
-                    self.activeRefinementID = nil
-                }
-            }
-            let startedAt = ProcessInfo.processInfo.systemUptime
-            do {
-                let result = try await ShotLensLogger.withRun(run) {
-                    try await provider.translateAvailable(
-                        texts,
-                        context: contextTexts,
-                        from: "auto",
-                        to: "zh-Hans",
-                        onProgress: nil
-                    )
-                }
-                guard !Task.isCancelled,
-                      self.activeRefinementID == refinementID,
-                      result.isComplete,
-                      let refinedBlocks = contentPlan.applyingAvailable(result.translations) else {
-                    return
-                }
-                overlay?.silentlyRefineTranslatedBlocks(refinedBlocks)
-                ShotLensLogger.event(
-                    "translation_refinement_completed",
-                    run: run,
-                    stage: "translation",
-                    outcome: "success",
-                    fields: [
-                        "provider": provider.name,
-                        "duration_ms": String(max(0, Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)))
-                    ]
-                )
-            } catch {
-                if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
-                ShotLensLogger.event(
-                    "translation_refinement_failed",
-                    run: run,
-                    level: .warning,
-                    stage: "translation",
-                    outcome: "ignored",
-                    error: error
-                )
-            }
-        }
-    }
-
     private func translationFailureKind(for error: Error) -> PipelineFailureKind {
         if let urlError = error as? URLError {
             switch urlError.code {
@@ -1385,18 +1605,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startOCRTranslationAttempt(
-        captured: CapturedScreenshot,
+        ocrCaptureProvider: LazyOCRCaptureBox,
         displayPixelSize: CGSize,
-        displayCropRectInOCR: CGRect,
         overlay: OverlayWindow?,
         settings: TranslationSettings,
         run: ShotLensRunContext,
         onReselect: @escaping @MainActor () -> Void,
         preOCRContext: PreOCRContext? = nil
     ) {
-        activeRefinementTask?.cancel()
-        activeRefinementTask = nil
-        activeRefinementID = nil
         guard let attemptID = translationAttemptGate.begin() else {
             ShotLensLogger.event("translation_attempt_ignored", level: .warning, stage: "flow", outcome: "duplicate")
             return
@@ -1406,9 +1622,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             await ShotLensLogger.withRun(run) {
                 await self.translate(
-                    captured: captured,
+                    ocrCaptureProvider: ocrCaptureProvider,
                     displayPixelSize: displayPixelSize,
-                    displayCropRectInOCR: displayCropRectInOCR,
                     overlay: overlay,
                     settings: settings,
                     run: run,
@@ -1428,11 +1643,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings: TranslationSettings,
         run: ShotLensRunContext,
         existingTranslations: [String?]?,
-        preferCloudOnly: Bool = false
+        preferCloudOnly: Bool = false,
+        fallbackRenderedBlocks: [TranslatedBlock]? = nil
     ) {
-        activeRefinementTask?.cancel()
-        activeRefinementTask = nil
-        activeRefinementID = nil
         guard let attemptID = translationAttemptGate.begin() else {
             ShotLensLogger.event("translation_attempt_ignored", level: .warning, stage: "translation", outcome: "duplicate")
             return
@@ -1450,7 +1663,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     run: run,
                     attemptID: attemptID,
                     existingTranslations: existingTranslations,
-                    preferCloudOnly: preferCloudOnly
+                    preferCloudOnly: preferCloudOnly,
+                    fallbackRenderedBlocks: fallbackRenderedBlocks
                 )
             }
             self.finishTranslationAttempt(attemptID)
@@ -1465,9 +1679,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func cancelActiveTranslation(run: ShotLensRunContext) {
-        activeRefinementTask?.cancel()
-        activeRefinementTask = nil
-        activeRefinementID = nil
         guard activeTranslationTask != nil || translationAttemptGate.isRunning else { return }
         activeTranslationTask?.cancel()
         activeTranslationTask = nil
@@ -1479,9 +1690,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     private func showInteractiveOverlay(
-        ocrCapture: CapturedScreenshot,
+        ocrCaptureProvider: LazyOCRCaptureBox,
         displayImage: CGImage,
-        displayCropRectInOCR: CGRect,
         selection: CGRect,
         displayScale: CGFloat,
         translationSettings: TranslationSettings,
@@ -1507,9 +1717,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let retryOCR: () -> Void = { [weak self, weak overlay] in
                 guard let self else { return }
                 self.startOCRTranslationAttempt(
-                    captured: ocrCapture,
+                    ocrCaptureProvider: ocrCaptureProvider,
                     displayPixelSize: CGSize(width: displayImage.width, height: displayImage.height),
-                    displayCropRectInOCR: displayCropRectInOCR,
                     overlay: overlay,
                     settings: translationSettings,
                     run: run,
@@ -1531,9 +1740,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 fields: ["duration_ms": String(run.elapsedMilliseconds())]
             )
             self.startOCRTranslationAttempt(
-                captured: ocrCapture,
+                ocrCaptureProvider: ocrCaptureProvider,
                 displayPixelSize: CGSize(width: displayImage.width, height: displayImage.height),
-                displayCropRectInOCR: displayCropRectInOCR,
                 overlay: overlay,
                 settings: translationSettings,
                 run: run,

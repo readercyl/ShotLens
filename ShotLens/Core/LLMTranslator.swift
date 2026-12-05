@@ -1003,7 +1003,8 @@ struct LLMTranslator: TranslationProvider {
                     let finalized = try finalizeAvailableSlots(
                         indexedSlots,
                         sources: texts,
-                        allowSoftSingleFallback: true
+                        allowSoftSingleFallback: true,
+                        isRecoveryAttempt: isRecoveryAttempt
                     )
                     return BatchSlotResult(slots: finalized, wasTruncated: wasTruncated)
                 }
@@ -1011,7 +1012,8 @@ struct LLMTranslator: TranslationProvider {
                     let finalized = try finalizeAvailableSlots(
                         structured.map(Optional.some),
                         sources: texts,
-                        allowSoftSingleFallback: true
+                        allowSoftSingleFallback: true,
+                        isRecoveryAttempt: isRecoveryAttempt
                     )
                     return BatchSlotResult(slots: finalized, wasTruncated: wasTruncated)
                 }
@@ -1026,7 +1028,8 @@ struct LLMTranslator: TranslationProvider {
                 let finalized = try finalizeAvailableSlots(
                     [plain],
                     sources: texts,
-                    allowSoftSingleFallback: true
+                    allowSoftSingleFallback: true,
+                    isRecoveryAttempt: isRecoveryAttempt
                 )
                 return BatchSlotResult(slots: finalized, wasTruncated: wasTruncated)
             }
@@ -1038,7 +1041,8 @@ struct LLMTranslator: TranslationProvider {
                 let finalized = try finalizeAvailableSlots(
                     candidateSlots,
                     sources: texts,
-                    allowSoftSingleFallback: allowSoftSingleFallback
+                    allowSoftSingleFallback: allowSoftSingleFallback,
+                    isRecoveryAttempt: isRecoveryAttempt
                 )
                 return BatchSlotResult(slots: finalized, wasTruncated: wasTruncated)
             } catch TranslationError.invalidLLMResponse {
@@ -1562,13 +1566,20 @@ struct LLMTranslator: TranslationProvider {
         source: String,
         checkShift: Bool,
         batchWasIncomplete: Bool,
-        allowSoftSingleFallback: Bool
+        allowSoftSingleFallback: Bool,
+        isRecoveryAttempt: Bool = false
     ) -> String? {
         let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "empty" }
         if looksLikeModelArtifact(trimmed) { return "artifact" }
         if looksLikePolicyMistranslation(trimmed, source: source) { return "policy" }
-        if looksLikeUntranslatedSource(trimmed, source: source) { return "untranslated" }
+        if looksLikeUntranslatedSource(
+            trimmed,
+            source: source,
+            allowRecoveryProperNamePreservation: allowSoftSingleFallback
+        ) {
+            return "untranslated"
+        }
         if checkShift, looksLikeShiftedSlot(trimmed, source: source, batchWasIncomplete: batchWasIncomplete) {
             return "shifted"
         }
@@ -1590,21 +1601,24 @@ struct LLMTranslator: TranslationProvider {
         source: String,
         checkShift: Bool = true,
         batchWasIncomplete: Bool = false,
-        allowSoftSingleFallback: Bool = false
+        allowSoftSingleFallback: Bool = false,
+        isRecoveryAttempt: Bool = false
     ) -> Bool {
         validationFailureReason(
             normalized,
             source: source,
             checkShift: checkShift,
             batchWasIncomplete: batchWasIncomplete,
-            allowSoftSingleFallback: allowSoftSingleFallback
+            allowSoftSingleFallback: allowSoftSingleFallback,
+            isRecoveryAttempt: isRecoveryAttempt
         ) == nil
     }
 
     private func finalizeAvailableSlots(
         _ slots: [String?],
         sources: [String],
-        allowSoftSingleFallback: Bool = false
+        allowSoftSingleFallback: Bool = false,
+        isRecoveryAttempt: Bool = false
     ) throws -> [String?] {
         guard slots.count == sources.count else { throw TranslationError.invalidLLMResponse }
         let batchWasIncomplete = slots.contains { $0 == nil }
@@ -1618,7 +1632,8 @@ struct LLMTranslator: TranslationProvider {
                 source: sources[index],
                 checkShift: shouldCheckShift,
                 batchWasIncomplete: batchWasIncomplete,
-                allowSoftSingleFallback: allowSoftSingleFallback
+                allowSoftSingleFallback: allowSoftSingleFallback,
+                isRecoveryAttempt: isRecoveryAttempt
             ) {
                 if firstReason == nil { firstReason = reason }
                 result[index] = nil
@@ -1722,11 +1737,23 @@ struct LLMTranslator: TranslationProvider {
         return !hasCorruptedDigit && !chineseValues.isEmpty
     }
 
-    private func looksLikeUntranslatedSource(_ translation: String, source: String) -> Bool {
+    private func looksLikeUntranslatedSource(
+        _ translation: String,
+        source: String,
+        allowRecoveryProperNamePreservation: Bool = false
+    ) -> Bool {
         let normalizedTranslation = translation.normalizedForUntranslatedCheck
         let normalizedSource = source.normalizedForUntranslatedCheck
         guard normalizedTranslation == normalizedSource, !normalizedSource.isEmpty else { return false }
         guard !source.isLikelyProtectedIdentifier else { return false }
+        if source.isAlreadyChineseWithProtectedTokens {
+            return false
+        }
+        // 恢复轮次中，若模型再次一致原样保留一个未入白名单的 2–3 词首字母大写专名短语（如人名/媒体名），
+        // 认定为合法专名保留而非翻译遗漏，避免死循环重试。
+        if allowRecoveryProperNamePreservation && source.isLikelyUnlistedProperNamePhrase {
+            return false
+        }
         if source.englishTranslationCandidate.isLikelyTranslatableEnglishText {
             return true
         }
@@ -2808,28 +2835,189 @@ private extension String {
 
     var isLikelyProtectedIdentifier: Bool {
         let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
         if trimmed.isLikelyProductIdentifier { return true }
         if protectedTextRuns.contains(trimmed) { return true }
         if Self.knownProtectedProperNames.contains(trimmed.lowercased()) { return true }
-        // 点分技术标识/文件名/域名（如 config.json、api.deepseek.com、ShotLens.app）或命令行标志/路径
+        // 全大写技术缩写/徽标（如 API、SDK、NSA、PDF、OCR、HTTP/2、USB-C），排除常见全大写 UI 按钮词（SAVE/OPEN/CANCEL 等）。
+        if trimmed.isShortAllCapsAcronym {
+            return true
+        }
+        // 点分技术标识/文件名/域名、邮箱、路径、命令行标志或标签
         if !trimmed.contains(" ") {
             if trimmed.range(of: #"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$"#, options: .regularExpression) != nil {
                 return true
             }
-            if trimmed.hasPrefix("--") || trimmed.hasPrefix("@") || trimmed.contains("_") || trimmed.contains("::") {
+            if trimmed.range(of: #"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$"#, options: .regularExpression) != nil {
+                return true
+            }
+            if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || trimmed.hasPrefix("./")
+                || trimmed.hasPrefix("--") || trimmed.hasPrefix("@") || trimmed.hasPrefix("#")
+                || trimmed.contains("_") || trimmed.contains("::") {
+                return true
+            }
+        }
+        // 含已知品牌或驼峰产品名的 2–3 词专名组合（如 "Claude Code"、"DeepSeek API"、"GitHub Actions"、"macOS 26.4"），
+        // 严格要求首词/锚点为已知品牌或驼峰产品名，且绝不包含常规英文 UI 词/功能词/报错词，
+        // 避免误放行 "API Key Required"、"Export PDF"、"Apple Privacy Policy"、"24h Weather Forecast" 等需翻译短语。
+        let words = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        if (2...3).contains(words.count),
+           trimmed.count <= 40,
+           !trimmed.containsSentencePunctuation,
+           !words.contains(where: {
+               let lower = $0.lowercased()
+               return Self.ordinaryEnglishUIOrFunctionWords.contains(lower)
+                   || Self.allCapsOrdinaryUIWords.contains(lower)
+           }) {
+            let hasBrandOrCamelAnchor = words.contains { word in
+                Self.knownProtectedProperNames.contains(word.lowercased())
+                    || word.isCamelCaseProductName
+            }
+            let allNameShaped = words.allSatisfy { word in
+                Self.knownProtectedProperNames.contains(word.lowercased())
+                    || word.isCamelCaseProductName
+                    || word.isShortAllCapsAcronym
+                    || word.isCapitalizedNameWord
+                    || word.range(of: #"^(?:v?\d+(?:\.\d+)*|\d+[+-]?)$"#, options: [.regularExpression, .caseInsensitive]) != nil
+            }
+            if hasBrandOrCamelAnchor && allNameShaped {
                 return true
             }
         }
         return false
     }
 
+    var isCamelCaseProductName: Bool {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.contains(" "), !trimmed.contains("-") else { return false }
+        return trimmed.contains(where: { $0.isLowercase })
+            && trimmed.dropFirst().contains(where: { $0.isUppercase })
+    }
+
+    var isShortAllCapsAcronym: Bool {
+        let trimmed = trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".,;:!?()[]{}\"'“”‘’")))
+        guard trimmed.count >= 2, trimmed.count <= 12, !trimmed.containsCJK, !trimmed.contains(" ") else { return false }
+        let letters = trimmed.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+        guard letters.count >= 2, letters.count <= 5 else { return false }
+        let allASCIIUpper = letters.allSatisfy { (65...90).contains($0.value) }
+        guard allASCIIUpper else { return false }
+        // 仅允许单 token 大写技术缩写（如 API、SDK、HTTP/2、USB-C、UTF-8、HTTPS）；
+        // 5 字母纯字母全大写若不在技术缩写白名单（如 CLOSE/CLEAR/RETRY/ERROR/APPLY/START），一律视为普通英文词要求翻译。
+        guard trimmed.range(of: #"^[A-Z0-9][A-Z0-9\-/+.]*$"#, options: .regularExpression) != nil else {
+            return false
+        }
+        let hasDigitOrPunct = trimmed.unicodeScalars.contains { !CharacterSet.letters.contains($0) }
+        if !hasDigitOrPunct && letters.count == 5 && !Self.fiveLetterTechAcronyms.contains(trimmed.lowercased()) {
+            return false
+        }
+        let tokens = trimmed.split(whereSeparator: { $0 == "-" || $0 == "/" || $0 == "." || $0 == "+" }).map { $0.lowercased() }
+        guard !tokens.isEmpty else { return false }
+        if tokens.contains(where: {
+            Self.allCapsOrdinaryUIWords.contains($0) || Self.ordinaryEnglishUIOrFunctionWords.contains($0)
+        }) {
+            return false
+        }
+        return true
+    }
+
+    var isCapitalizedNameWord: Bool {
+        guard let first = first, first.isUppercase, count >= 2,
+              contains(where: \.isLowercase) else { return false }
+        return unicodeScalars.allSatisfy { scalar in
+            CharacterSet.letters.contains(scalar) || scalar == "-" || scalar == "'" || scalar == "’"
+        }
+    }
+
+    /// 中英混排文本（不含日文假名及其他非 ASCII 外语字母）中，若非汉字片段全部是受保护品牌/缩写/标识
+    /// （如 "DeepSeek API 密钥"、"macOS 26 设置"），则本身已是完整中文，模型原样返回时不应判为“未翻译”。
+    var isAlreadyChineseWithProtectedTokens: Bool {
+        guard containsCJK, !containsJapaneseKana else { return false }
+        // 若包含任何非汉字、非 ASCII 拉丁字母（例如韩文、俄文、阿拉伯文、泰文、希腊文、带变音拉丁文），绝不放行。
+        let hasNonASCIIForeignLetter = unicodeScalars.contains { scalar in
+            CharacterSet.letters.contains(scalar)
+                && !scalar.isHan
+                && !((65...90).contains(scalar.value) || (97...122).contains(scalar.value))
+        }
+        guard !hasNonASCIIForeignLetter else { return false }
+
+        guard let regex = try? NSRegularExpression(pattern: #"[A-Za-z][A-Za-z0-9 ._\-/+#@:]*"#) else {
+            return false
+        }
+        let nsText = self as NSString
+        let matches = regex.matches(in: self, range: NSRange(location: 0, length: nsText.length))
+        guard !matches.isEmpty else { return true }
+        return matches.allSatisfy { match in
+            let span = nsText.substring(with: match.range)
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".:/-")))
+            guard span.containsTranslatableLetterOutsideHan else { return true }
+            if span.isLikelyProtectedIdentifier { return true }
+            let words = span.split(whereSeparator: \.isWhitespace).map(String.init)
+            return !words.isEmpty && words.allSatisfy { $0.isLikelyProtectedIdentifier }
+        }
+    }
+
+    /// 未入静态白名单的 2–3 词首字母大写专名短语（人名、公司/媒体名等），仅用于 Stage 2 孤立单条恢复确认后防误杀。
+    var isLikelyUnlistedProperNamePhrase: Bool {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 4, trimmed.count <= 36,
+              !trimmed.containsCJK,
+              !trimmed.containsSentencePunctuation else { return false }
+        let words = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard (2...3).contains(words.count) else { return false }
+        return words.allSatisfy { word in
+            let lower = word.lowercased()
+            return word.isCapitalizedNameWord
+                && !Self.ordinaryEnglishUIOrFunctionWords.contains(lower)
+                && !Self.allCapsOrdinaryUIWords.contains(lower)
+        }
+    }
+
+    private static let fiveLetterTechAcronyms: Set<String> = [
+        "ascii", "https", "kafka", "mysql", "nginx", "oauth", "redis", "webgl"
+    ]
+
+    private static let allCapsOrdinaryUIWords: Set<String> = [
+        "add", "all", "apply", "auto", "back", "buy", "copy", "data", "date", "done",
+        "edit", "end", "exit", "fail", "free", "help", "hide", "home", "info", "join",
+        "key", "keys", "live", "lock", "log", "logs", "menu", "mode", "more", "name",
+        "new", "next", "no", "note", "now", "off", "on", "open", "out", "plan",
+        "play", "quit", "rate", "run", "save", "send", "show", "skip", "sort", "step",
+        "stop", "sync", "tab", "tag", "task", "team", "text", "time", "tool", "top",
+        "try", "type", "unit", "user", "view", "wait", "warn", "work", "year", "yes",
+        "zone"
+    ]
+
+    private static let ordinaryEnglishUIOrFunctionWords: Set<String> = [
+        "a", "about", "account", "active", "add", "alert", "all", "an", "and", "annual",
+        "apply", "are", "as", "at", "auto", "back", "bar", "be", "billing", "button",
+        "by", "cancel", "center", "chart", "check", "clear", "click", "close", "compare",
+        "continue", "copy", "create", "dark", "data", "date", "debug", "delete", "description",
+        "detail", "details", "developer", "developers", "docs", "documentation", "download",
+        "edit", "enable", "error", "export", "failed", "feature", "file", "for", "forecast",
+        "from", "get", "go", "graph", "guide", "help", "history", "home", "how", "icon",
+        "import", "in", "info", "install", "into", "is", "it", "key", "keyboard", "keys",
+        "license", "light", "limit", "list", "live", "log", "login", "logout", "logs",
+        "manager", "menu", "mode", "monitor", "monthly", "more", "my", "network", "new",
+        "next", "no", "not", "now", "of", "off", "ok", "on", "open", "or", "out",
+        "overview", "page", "panel", "password", "pause", "plan", "please", "policy",
+        "preferences", "price", "print", "privacy", "profile", "pull", "quit", "rate",
+        "read", "recognition", "release", "remove", "report", "request", "requests",
+        "required", "reset", "retry", "run", "save", "search", "security", "select",
+        "send", "service", "set", "settings", "share", "shortcut", "shortcuts", "show",
+        "sign", "start", "status", "stop", "submit", "summary", "support", "sync",
+        "system", "table", "terms", "that", "the", "this", "time", "title", "to",
+        "total", "try", "update", "upload", "use", "user", "users", "view", "weather",
+        "window", "with", "yes", "your"
+    ]
+
     private static let knownProtectedProperNames: Set<String> = [
-        "anthropic", "apple", "claude", "cloudflare", "cursor", "deepseek", "discord",
-        "docker", "figma", "firebase", "gemini", "github", "gitlab", "google",
-        "homebrew", "ios", "ipados", "javascript", "kubernetes", "linux", "macos",
-        "meta", "microsoft", "notion", "nvidia", "openai", "python", "raycast",
-        "react", "rust", "shotlens", "slack", "stripe", "supabase", "swift",
-        "typescript", "vercel", "vue", "xcode"
+        "anthropic", "apple", "chatgpt", "chrome", "claude", "cloudflare", "codex",
+        "copilot", "cursor", "deepmind", "deepseek", "discord", "docker", "figma",
+        "firebase", "gemini", "github", "gitlab", "google", "homebrew", "ios",
+        "ipados", "javascript", "kubernetes", "linear", "linux", "macos", "meta",
+        "microsoft", "notion", "nvidia", "openai", "python", "raycast", "react",
+        "rust", "safari", "shotlens", "slack", "sonnet", "stripe", "substack",
+        "supabase", "swift", "typescript", "vercel", "vue", "xcode", "youtube"
     ]
 
     var englishTranslationCandidate: String {

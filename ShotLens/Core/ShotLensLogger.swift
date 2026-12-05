@@ -44,15 +44,30 @@ enum ShotLensLogger {
         "crop_ms", "display_block_count", "duration_ms", "enhanced_pass", "endpoint_host",
         "error_code", "error_domain", "error_number", "event_source", "finish_reason", "first_result_ms",
         "http_status", "image_height", "image_width", "ocr_block_count", "ocr_mode", "os_version",
-        "outcome", "overflow_count", "provider", "recovered_count", "recovery", "render_mode", "scenario",
+        "outcome", "overflow_count", "pretranslate_count", "pretranslate_hit",
+        "provider", "recovered_count", "recovery", "render_mode", "scenario",
         "screen_count", "selected_block_count", "selection_height", "selection_width",
         "semantic_block_count", "stage", "total_count", "total_duration_ms", "translation_engine",
         "trigger", "validation_reason", "render_duration_ms", "font_size", "required_height", "available_height"
     ]
 
     static var diagnosticDirectoryURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(Bundle.main.bundleIdentifier == "com.qingcheng.shotlens.mac.development" ? "Library/Logs/ShotLens-Development" : "Library/Logs/ShotLens", isDirectory: true)
+        if let customDir = ProcessInfo.processInfo.environment["SHOTLENS_LOG_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !customDir.isEmpty {
+            return URL(fileURLWithPath: customDir, isDirectory: true)
+        }
+        switch Bundle.main.bundleIdentifier {
+        case "com.qingcheng.shotlens.mac":
+            return FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Logs/ShotLens", isDirectory: true)
+        case "com.qingcheng.shotlens.mac.development":
+            return FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Logs/ShotLens-Development", isDirectory: true)
+        default:
+            return FileManager.default.temporaryDirectory
+                .appendingPathComponent("ShotLens-TestLogs", isDirectory: true)
+        }
     }
 
     private static var diagnosticFileURL: URL {

@@ -14,16 +14,69 @@ enum AppleTranslationPackState: Equatable, Sendable {
     case downloading
 }
 
+/// 本地离线翻译结果及缓存命中明细（用于遥测与零延迟预翻译验收）。
+struct AppleTranslationDetailedResult: Sendable {
+    let batch: TranslationBatchResult
+    let cacheHitCount: Int
+    let translatedCount: Int
+    let passthroughCount: Int
+}
+
+/// 纯内存有界 LRU 翻译缓存（绝不落盘、退进程即清），供拖拽期端侧预翻译与连续截图零延迟复用。
+private final class AppleTranslationMemoryCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxEntries: Int
+    private var values: [String: String] = [:]
+    private var order: [String] = []
+
+    init(maxEntries: Int = 192) {
+        self.maxEntries = max(16, maxEntries)
+    }
+
+    func value(forKey key: String) -> String? {
+        lock.withLock {
+            guard let found = values[key] else { return nil }
+            if let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+            }
+            order.append(key)
+            return found
+        }
+    }
+
+    func store(_ value: String, forKey key: String) {
+        lock.withLock {
+            values[key] = value
+            if let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+            }
+            order.append(key)
+            while order.count > maxEntries {
+                let oldest = order.removeFirst()
+                values.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    func clear() {
+        lock.withLock {
+            values.removeAll(keepingCapacity: false)
+            order.removeAll(keepingCapacity: false)
+        }
+    }
+}
+
 /// 基于 Apple 原生 `Translation.framework` 的端侧离线翻译引擎。
 /// - 编译目标保持 macOS 14.0，框架自动弱链接，不会影响 macOS 14 老用户启动。
 /// - macOS 26.0+ 无界面直调 `TranslationSession(installedSource:target:)`（按 actor 串行保护非 Sendable 会话），
 ///   macOS 26.4+ 启用 `.lowLatency` 与 `skipsTranslation`。
 /// - macOS 15.0–25.x 通过带取消/超时/单次恢复护栏的隐藏 `.translationTask` 桥接执行。
-/// - 未安装语言包或不支持语种时返回空/局部结果，由主链路自动无缝回退云端流式 LLM。
+/// - 离线可用时优先直出，并支持拖拽期纯本地投机预翻译与进程内 LRU 缓存复用。
 final class AppleTranslationEngine: @unchecked Sendable {
     static let shared = AppleTranslationEngine()
 
     static let offlineAccelerationEnabledKey = "ShotLens_OfflineAccelerationEnabled"
+    private static let installedSourcesCacheKey = "ShotLens_OfflineInstalledSourcesCache"
     static let didChangeAvailabilityNotification = Notification.Name("ShotLensAppleTranslationAvailabilityDidChange")
 
     /// 默认开启离线加速（仅在系统支持且离线语言包已就绪时生效，未安装时静默回退云端）。
@@ -52,12 +105,23 @@ final class AppleTranslationEngine: @unchecked Sendable {
     private var hasCheckedAvailability = false
     /// 每个语种对应一个串行化的热态会话容器，防止并发访问非 Sendable 的 `TranslationSession`。
     private var cachedSessions: [String: AnyObject] = [:]
+    /// 纯内存端侧译文缓存，支撑拖拽期预翻译命中与连续截图复用。
+    private let memoryCache = AppleTranslationMemoryCache(maxEntries: 192)
 
     private static let candidateSources = [
         "en", "ja", "ko", "fr", "de", "es", "pt", "ru", "it", "nl", "pl", "vi", "id", "th", "tr", "uk", "ar", "hi"
     ]
+    private static let candidateSourceSet = Set(candidateSources)
 
-    private init() {}
+    private init() {
+        if Self.isPlatformSupported,
+           let saved = UserDefaults.standard.stringArray(forKey: Self.installedSourcesCacheKey) {
+            let valid = Set(saved.filter { Self.candidateSourceSet.contains($0) })
+            if !valid.isEmpty {
+                installedSourcesToZhHans = valid
+            }
+        }
+    }
 
     /// 同步快速判断当前是否有任一常用离线包已就绪（供主流程零延迟预检）。
     var hasAnyInstalledPackCached: Bool {
@@ -76,8 +140,18 @@ final class AppleTranslationEngine: @unchecked Sendable {
         lock.withLock { installedSourcesToZhHans }
     }
 
+    func clearTranslationCacheForTesting() {
+        memoryCache.clear()
+    }
+
+    private static func cacheKey(sourceLang: String, targetLanguage: String, text: String) -> String {
+        "\(sourceLang)->\(targetLanguage)::\(text)"
+    }
+
     private func updateInstalledSources(_ installed: Set<String>) -> (changed: Bool, shouldPrewarmEn: Bool) {
-        lock.withLock {
+        let sorted = installed.sorted()
+        UserDefaults.standard.set(sorted, forKey: Self.installedSourcesCacheKey)
+        return lock.withLock {
             let changed = installed != installedSourcesToZhHans || !hasCheckedAvailability
             installedSourcesToZhHans = installed
             hasCheckedAvailability = true
@@ -154,20 +228,31 @@ final class AppleTranslationEngine: @unchecked Sendable {
         to targetLanguage: String = "zh-Hans",
         onProgress: TranslationProgressHandler? = nil
     ) async -> TranslationBatchResult? {
+        await translateAvailableDetailed(texts, to: targetLanguage, onProgress: onProgress)?.batch
+    }
+
+    /// 带缓存命中与端侧翻译统计的完整离线翻译入口。
+    func translateAvailableDetailed(
+        _ texts: [String],
+        to targetLanguage: String = "zh-Hans",
+        onProgress: TranslationProgressHandler? = nil
+    ) async -> AppleTranslationDetailedResult? {
         #if canImport(Translation)
         guard Self.isOfflineAccelerationEnabled, !texts.isEmpty else { return nil }
         guard #available(macOS 15.0, *) else { return nil }
 
         var installed = cachedInstalledSources()
-        if !hasCheckedAvailabilityCached {
+        if installed.isEmpty, !hasCheckedAvailabilityCached {
             installed = await queryInstalledSourcesToZhHans()
             _ = updateInstalledSources(installed)
         }
         guard !installed.isEmpty else { return nil }
 
+        let resolvedLanguages = resolveSourceLanguages(for: texts, installed: installed)
         var results = [String?](repeating: nil, count: texts.count)
         var buckets: [String: [(index: Int, text: String)]] = [:]
         var passthroughCount = 0
+        var cacheHitCount = 0
 
         for (index, rawText) in texts.enumerated() {
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -176,22 +261,37 @@ final class AppleTranslationEngine: @unchecked Sendable {
                 passthroughCount += 1
                 continue
             }
-            guard let sourceLang = detectSourceLanguage(for: trimmed),
+            guard let sourceLang = resolvedLanguages[index],
                   installed.contains(sourceLang) else {
+                continue
+            }
+            let key = Self.cacheKey(sourceLang: sourceLang, targetLanguage: targetLanguage, text: trimmed)
+            if let cached = memoryCache.value(forKey: key) {
+                results[index] = cached
+                cacheHitCount += 1
                 continue
             }
             buckets[sourceLang, default: []].append((index: index, text: trimmed))
         }
 
-        guard !buckets.isEmpty else {
-            if passthroughCount == texts.count {
-                return TranslationBatchResult(translations: results)
-            }
-            return nil
+        if buckets.isEmpty {
+            guard cacheHitCount > 0 || passthroughCount == texts.count else { return nil }
+            return AppleTranslationDetailedResult(
+                batch: TranslationBatchResult(translations: results),
+                cacheHitCount: cacheHitCount,
+                translatedCount: 0,
+                passthroughCount: passthroughCount
+            )
+        }
+
+        // 若部分块已命中预翻译缓存，立即在 0 ms 推送首帧渐进结果，再补齐剩余未缓存块。
+        let preCompleted = results.compactMap { $0 }.count
+        if cacheHitCount > 0, preCompleted > 0, preCompleted < texts.count {
+            await onProgress?(TranslationBatchResult(translations: results))
         }
 
         let targetLocale = Locale.Language(identifier: targetLanguage)
-        var translatedAny = false
+        var translatedCount = 0
 
         for (sourceLang, items) in buckets {
             if Task.isCancelled { return nil }
@@ -212,33 +312,103 @@ final class AppleTranslationEngine: @unchecked Sendable {
                     target: targetLocale
                 )
             }
-            for (idx, value) in translatedMap {
-                results[idx] = value
-                translatedAny = true
+            for item in items {
+                if let value = translatedMap[item.index] {
+                    results[item.index] = value
+                    translatedCount += 1
+                    let key = Self.cacheKey(sourceLang: sourceLang, targetLanguage: targetLanguage, text: item.text)
+                    memoryCache.store(value, forKey: key)
+                }
             }
         }
 
-        guard translatedAny || passthroughCount > 0 else { return nil }
-        return TranslationBatchResult(translations: results)
+        guard translatedCount > 0 || cacheHitCount > 0 else { return nil }
+        return AppleTranslationDetailedResult(
+            batch: TranslationBatchResult(translations: results),
+            cacheHitCount: cacheHitCount,
+            translatedCount: translatedCount,
+            passthroughCount: passthroughCount
+        )
         #else
         return nil
+        #endif
+    }
+
+    /// 拖拽框选期纯本地微批预翻译：逐条提交到已预热的 Apple ANE 会话并写入纯内存 LRU 缓存。
+    /// - Note: 每条检查 `shouldContinue()` 与 `Task.isCancelled`，松手瞬间立刻让出，绝不阻塞主流程，也不拆毁热态会话。
+    @discardableResult
+    func pretranslateSpeculatively(
+        _ texts: [String],
+        to targetLanguage: String = "zh-Hans",
+        shouldContinue: @escaping @Sendable () -> Bool
+    ) async -> Int {
+        #if canImport(Translation)
+        guard Self.isOfflineAccelerationEnabled, !texts.isEmpty, shouldContinue() else { return 0 }
+        guard #available(macOS 26.0, *) else { return 0 }
+
+        let installed = cachedInstalledSources()
+        guard !installed.isEmpty else { return 0 }
+
+        let resolvedLanguages = resolveSourceLanguages(for: texts, installed: installed)
+        let targetLocale = Locale.Language(identifier: targetLanguage)
+        var newlyCached = 0
+
+        for (index, rawText) in texts.enumerated() {
+            if Task.isCancelled || !shouldContinue() { break }
+            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !shouldKeepUntranslatedLocally(trimmed),
+                  let sourceLang = resolvedLanguages[index],
+                  installed.contains(sourceLang) else {
+                continue
+            }
+            let key = Self.cacheKey(sourceLang: sourceLang, targetLanguage: targetLanguage, text: trimmed)
+            if memoryCache.value(forKey: key) != nil {
+                continue
+            }
+            let actorSession = obtainSessionMacOS26(sourceIdentifier: sourceLang, target: targetLocale)
+            switch await actorSession.translateSingleSpeculative(
+                text: trimmed,
+                sourceIdentifier: sourceLang,
+                shouldContinue: shouldContinue
+            ) {
+            case .translated(let translated):
+                memoryCache.store(translated, forKey: key)
+                newlyCached += 1
+            case .stopped:
+                return newlyCached
+            case .failed:
+                // 真实执行失败（例如语言包在系统设置中被卸载或翻译守护异常）：立即终止预翻译循环并后台自愈。
+                refreshAvailabilityAndPrewarm()
+                return newlyCached
+            }
+        }
+        return newlyCached
+        #else
+        return 0
         #endif
     }
 
     #if canImport(Translation)
     @available(macOS 15.0, *)
     private func queryInstalledSourcesToZhHans() async -> Set<String> {
-        let availability = LanguageAvailability()
         let target = Locale.Language(identifier: "zh-Hans")
-        // 先检查最常用的 en/ja/ko，再检查其余语言。
-        var installed = Set<String>()
-        for code in Self.candidateSources {
-            let status = await availability.status(from: Locale.Language(identifier: code), to: target)
-            if status == .installed {
-                installed.insert(code)
+        return await withTaskGroup(of: String?.self) { group in
+            for code in Self.candidateSources {
+                group.addTask {
+                    let availability = LanguageAvailability()
+                    let status = await availability.status(from: Locale.Language(identifier: code), to: target)
+                    return status == .installed ? code : nil
+                }
             }
+            var installed = Set<String>()
+            for await code in group {
+                if let code {
+                    installed.insert(code)
+                }
+            }
+            return installed
         }
-        return installed
     }
 
     @available(macOS 15.0, *)
@@ -293,6 +463,8 @@ final class AppleTranslationEngine: @unchecked Sendable {
         } catch {
             let key = "\(sourceIdentifier)->\(target.minimalIdentifier)"
             removeCachedSession(forKey: key)
+            // 若持久化的已装语言包缓存已过期（例如用户在系统设置卸载了语言包），后台立即刷新并自愈。
+            refreshAvailabilityAndPrewarm()
             ShotLensLogger.event(
                 "apple_translation_failed",
                 level: .warning,
@@ -311,11 +483,16 @@ final class AppleTranslationEngine: @unchecked Sendable {
         sourceIdentifier: String,
         target: Locale.Language
     ) async -> [Int: String] {
-        await MacOS15TranslationBridge.shared.translate(
+        let translated = await MacOS15TranslationBridge.shared.translate(
             items: items,
             source: Locale.Language(identifier: sourceIdentifier),
             target: target
         )
+        if translated.isEmpty && !Task.isCancelled {
+            // macOS 15 路径下若持久化语言包缓存已失效，后台立即刷新并自愈。
+            refreshAvailabilityAndPrewarm()
+        }
+        return translated
     }
 
     /// 在 macOS 26.4+ 中为 URL、反引号代码和已有中文标注 `skipsTranslation`，
@@ -372,31 +549,124 @@ final class AppleTranslationEngine: @unchecked Sendable {
         return false
     }
 
+    private enum BlockLanguageClassification {
+        case passthrough
+        case strongNonLatin(String)
+        case unsupportedNonLatin
+        case latin(code: String?, confidence: Double, pureASCII: Bool, charCount: Int, wordCount: Int, isFallback: Bool)
+    }
+
+    /// 批量语种判定（带选区文档级语种先验）：
+    /// - 强非拉丁文字（日/韩/俄/阿/泰/印/越/希腊等）绝不被拉丁主语种覆盖；
+    /// - 仅高置信块（confidence >= 0.65 且非兜底）参与选举主语种，防止法/德菜单借兜底反向推举出英文主语种；
+    /// - 高置信非英文长句（即使纯 ASCII，如德/意/瑞典语完整句子）绝不被强行改判为英文。
+    func resolveSourceLanguages(for texts: [String], installed: Set<String>) -> [String?] {
+        guard !texts.isEmpty else { return [] }
+        let classifications = texts.map { classifyBlockLanguage($0) }
+
+        var highConfidenceLatinCounts: [String: Int] = [:]
+        var highConfidenceLatinChars: [String: Int] = [:]
+        var totalLatinBlocks = 0
+        var totalLatinChars = 0
+
+        for item in classifications {
+            if case let .latin(code, confidence, _, charCount, _, isFallback) = item {
+                totalLatinBlocks += 1
+                totalLatinChars += charCount
+                if !isFallback, confidence >= 0.65, let code {
+                    highConfidenceLatinCounts[code, default: 0] += 1
+                    highConfidenceLatinChars[code, default: 0] += charCount
+                }
+            }
+        }
+
+        let dominantLatin: String? = {
+            guard totalLatinBlocks >= 2,
+                  let (lang, count) = highConfidenceLatinCounts.max(by: { $0.value < $1.value }) else {
+                return nil
+            }
+            let chars = highConfidenceLatinChars[lang] ?? 0
+            let blockRatio = Double(count) / Double(totalLatinBlocks)
+            let charRatio = Double(chars) / Double(max(totalLatinChars, 1))
+            if (count >= 2 && blockRatio >= 0.60)
+                || (count >= 1 && charRatio >= 0.72 && chars >= 40) {
+                return lang
+            }
+            return nil
+        }()
+
+        return classifications.map { item in
+            switch item {
+            case .passthrough, .unsupportedNonLatin:
+                return nil
+            case .strongNonLatin(let code):
+                return code
+            case let .latin(code, confidence, pureASCII, charCount, wordCount, isFallback):
+                // 高置信明确命中某语种且与文档主语种一致或已安装，直接采用。
+                if !isFallback, confidence >= 0.65, let code, installed.contains(code) {
+                    return code
+                }
+                if let dominant = dominantLatin {
+                    if pureASCII {
+                        // 仅对低置信、兜底或极短词块（<= 16 字符且 <= 2 词且非极高置信）套用文档主语种；
+                        // 既把英文文档里的短词归入 en，也把法/德菜单里的短兜底词（如 "Bonjour"/"Mode"）归回法/德语而非误送英文包；
+                        // 高置信多词外语整句（如纯 ASCII 德/意/瑞典语长句）绝不覆盖。
+                        if isFallback || confidence < 0.65 || (wordCount <= 2 && charCount <= 16 && confidence < 0.90) {
+                            return dominant
+                        }
+                    } else if installed.contains(dominant) {
+                        // 英文文档中的 1–2 词重音借词/人地名（如 Résumé / Café / São Paulo）归入已装主语种；
+                        // 真正的法/德/西短语或句子（如 "Paramètres avancés" 或完整外语长句）仍保留原语种交云端处理。
+                        if (wordCount <= 2 && charCount <= 16) || (charCount <= 40 && confidence < 0.85) {
+                            return dominant
+                        }
+                    }
+                }
+                return code
+            }
+        }
+    }
+
     func detectSourceLanguage(for text: String) -> String? {
+        switch classifyBlockLanguage(text) {
+        case .passthrough, .unsupportedNonLatin:
+            return nil
+        case .strongNonLatin(let code):
+            return code
+        case let .latin(code, _, _, _, _, _):
+            return code
+        }
+    }
+
+    private func classifyBlockLanguage(_ text: String) -> BlockLanguageClassification {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !shouldKeepUntranslatedLocally(trimmed) else {
+            return .passthrough
+        }
         // 1. 强非拉丁脚本特征（零误判、微秒级）
-        let scalars = text.unicodeScalars
+        let scalars = trimmed.unicodeScalars
         if scalars.contains(where: { (0x3040...0x30FF).contains($0.value) || (0x31F0...0x31FF).contains($0.value) }) {
-            return "ja"
+            return .strongNonLatin("ja")
         }
         if scalars.contains(where: { (0xAC00...0xD7AF).contains($0.value) || (0x1100...0x11FF).contains($0.value) }) {
-            return "ko"
+            return .strongNonLatin("ko")
         }
         if scalars.contains(where: { (0x0400...0x04FF).contains($0.value) }) {
-            return "ru"
+            return .strongNonLatin("ru")
         }
         if scalars.contains(where: { (0x0600...0x06FF).contains($0.value) }) {
-            return "ar"
+            return .strongNonLatin("ar")
         }
         if scalars.contains(where: { (0x0E00...0x0E7F).contains($0.value) }) {
-            return "th"
+            return .strongNonLatin("th")
         }
         if scalars.contains(where: { (0x0900...0x097F).contains($0.value) }) {
-            return "hi"
+            return .strongNonLatin("hi")
         }
         if scalars.contains(where: { (0x1E00...0x1EFF).contains($0.value) }) {
-            return "vi"
+            return .strongNonLatin("vi")
         }
-        // 希腊文、希伯来文等不支持离线直翻或易误判为英语的脚本直接交由 NLLanguageRecognizer / 云端处理。
+        // 希腊文、希伯来文等不支持离线直翻或易误判为英语的脚本直接交由云端处理。
         let hasOtherNonLatinLetter = scalars.contains { scalar in
             guard CharacterSet.letters.contains(scalar) else { return false }
             let v = scalar.value
@@ -405,7 +675,7 @@ final class AppleTranslationEngine: @unchecked Sendable {
             return !isHan && !isLatin
         }
         if hasOtherNonLatinLetter {
-            return nil
+            return .unsupportedNonLatin
         }
 
         // 2. 去掉中文汉字后用 NLLanguageRecognizer 识别拉丁语系（防止中英混排被判成 zh-Hans）
@@ -415,34 +685,52 @@ final class AppleTranslationEngine: @unchecked Sendable {
                 || (0xF900...0xFAFF).contains(scalar.value))
         }).trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard !foreignPart.isEmpty else { return nil }
+        guard !foreignPart.isEmpty else { return .passthrough }
 
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(foreignPart)
-        let hypotheses = recognizer.languageHypotheses(withMaximum: 2)
+        let hypotheses = recognizer.languageHypotheses(withMaximum: 3)
         let best = hypotheses.max(by: { $0.value < $1.value })
+        let englishProb = hypotheses[.english] ?? 0
 
         let isPureASCIILatin = !foreignPart.unicodeScalars.contains { scalar in
             CharacterSet.letters.contains(scalar) && !((65...90).contains(scalar.value) || (97...122).contains(scalar.value))
         }
+        let wordCount = foreignPart.split(whereSeparator: \.isWhitespace).count
+        let isShortPureASCII = isPureASCIILatin && foreignPart.count <= 28 && wordCount <= 3
 
-        if let best, let mapped = mapNLLanguage(best.key) {
-            // 高置信度直接采用（避免把德语 "Einstellungen"、西班牙语 "Guardar" 等错路由到英文包）。
-            if best.value >= 0.65 {
-                return mapped
-            }
-            // 中等置信度且包含非 ASCII 拉丁变音符（如法/德/西/葡），采用识别结果。
-            if !isPureASCIILatin && best.value >= 0.45 {
-                return mapped
+        if let best {
+            if let mapped = mapNLLanguage(best.key) {
+                if mapped == "en", best.value >= 0.65 {
+                    return .latin(code: "en", confidence: best.value, pureASCII: isPureASCIILatin, charCount: foreignPart.count, wordCount: wordCount, isFallback: false)
+                }
+                if mapped != "en" {
+                    // 短纯 ASCII 词：真实外语 UI 词（如 Annuler/Fermer/Guardar/Willkommen）在 NLLanguageRecognizer 中
+                    // 具有 best >= 0.65 且 en < 0.08；而中英法共用词（Profile/Mode/Version）en >= 0.08 或 best < 0.65。
+                    if isShortPureASCII {
+                        if best.value >= 0.65 && englishProb < 0.08 {
+                            return .latin(code: mapped, confidence: best.value, pureASCII: true, charCount: foreignPart.count, wordCount: wordCount, isFallback: false)
+                        }
+                        return .latin(code: "en", confidence: max(englishProb, 0.35), pureASCII: true, charCount: foreignPart.count, wordCount: wordCount, isFallback: true)
+                    }
+                    if best.value >= 0.65 {
+                        return .latin(code: mapped, confidence: best.value, pureASCII: isPureASCIILatin, charCount: foreignPart.count, wordCount: wordCount, isFallback: false)
+                    }
+                    if !isPureASCIILatin && best.value >= 0.45 {
+                        return .latin(code: mapped, confidence: best.value, pureASCII: false, charCount: foreignPart.count, wordCount: wordCount, isFallback: false)
+                    }
+                }
+            } else if best.value >= 0.65 && englishProb < 0.08 {
+                // 未纳入离线候选列表的高置信拉丁语种（如瑞典语、丹麦语、挪威语等），绝不强行当作英文直翻。
+                return .latin(code: nil, confidence: best.value, pureASCII: isPureASCIILatin, charCount: foreignPart.count, wordCount: wordCount, isFallback: false)
             }
         }
 
-        // 仅对纯 ASCII 短 UI 词条（如 "Settings", "Copy", "Cancel"）在低置信时按英文兜底；
-        // 非纯 ASCII 或无法映射语种返回 nil，由云端大模型处理而非强行送进英文包。
+        // 仅对低置信纯 ASCII 短 UI 词条按英文兜底（标记为 isFallback，不参与主语种选举）。
         if isPureASCIILatin {
-            return "en"
+            return .latin(code: "en", confidence: max(englishProb, 0.35), pureASCII: true, charCount: foreignPart.count, wordCount: wordCount, isFallback: true)
         }
-        return nil
+        return .latin(code: nil, confidence: best?.value ?? 0, pureASCII: false, charCount: foreignPart.count, wordCount: wordCount, isFallback: true)
     }
 
     private func mapNLLanguage(_ language: NLLanguage) -> String? {
@@ -530,6 +818,46 @@ private actor SerializedAppleTranslationSession {
         _ = try? await session.translate("Hello")
     }
 
+    enum SpeculativeResult: Sendable {
+        case translated(String)
+        case stopped
+        case failed
+    }
+
+    /// 拖拽期单条投机预翻译：在获得独占令牌后再次校验 `shouldContinue()`，
+    /// 绝不因合作式停止或任务取消拆毁热态会话，确保松手瞬间零冷启开销。
+    func translateSingleSpeculative(
+        text: String,
+        sourceIdentifier: String,
+        shouldContinue: @escaping @Sendable () -> Bool
+    ) async -> SpeculativeResult {
+        guard !Task.isCancelled, shouldContinue() else { return .stopped }
+        await acquireTurn()
+        defer { releaseTurn() }
+        guard !Task.isCancelled, shouldContinue() else { return .stopped }
+
+        do {
+            let response: TranslationSession.Response
+            if #available(macOS 26.4, *) {
+                let attributed = AppleTranslationEngine.makeProtectedAttributedString(
+                    text,
+                    sourceIdentifier: sourceIdentifier
+                )
+                response = try await session.translate(attributed)
+            } else {
+                response = try await session.translate(text)
+            }
+            let translated = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return translated.isEmpty ? .failed : .translated(translated)
+        } catch {
+            if error is CancellationError || Task.isCancelled || !shouldContinue() {
+                return .stopped
+            }
+            resetSession()
+            return .failed
+        }
+    }
+
     func translate(
         items: [(index: Int, text: String)],
         sourceIdentifier: String,
@@ -562,7 +890,7 @@ private actor SerializedAppleTranslationSession {
         var output: [Int: String] = [:]
         var progressive = currentResults
 
-        if items.count <= 3 {
+        if items.count == 1 {
             let responses = try await session.translations(from: requests)
             if Task.isCancelled {
                 resetSession()

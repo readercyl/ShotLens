@@ -8,14 +8,20 @@ final class InProcessSelectionOverlay {
     private var continuation: CheckedContinuation<CGRect?, Never>?
     private var didFinish = false
 
-    func select(frozenScreenshot: FrozenScreenshot?) async -> CGRect? {
+    func select(
+        frozenScreenshot: FrozenScreenshot?,
+        onSelectionChanged: ((CGRect) -> Void)? = nil
+    ) async -> CGRect? {
         await withCheckedContinuation { continuation in
             self.continuation = continuation
-            show(frozenScreenshot: frozenScreenshot)
+            show(frozenScreenshot: frozenScreenshot, onSelectionChanged: onSelectionChanged)
         }
     }
 
-    private func show(frozenScreenshot: FrozenScreenshot?) {
+    private func show(
+        frozenScreenshot: FrozenScreenshot?,
+        onSelectionChanged: ((CGRect) -> Void)?
+    ) {
         let screens = NSScreen.screens
         let targetScreen = frozenScreenshot.flatMap { snapshot in
             screens.first { $0.frame == snapshot.screenRect }
@@ -55,6 +61,7 @@ final class InProcessSelectionOverlay {
         let view = InProcessSelectionView(frame: CGRect(origin: .zero, size: screen.frame.size))
         view.screenOrigin = screen.frame.origin
         view.backgroundImage = frozenScreenshot?.image
+        view.onSelectionChanged = onSelectionChanged
         view.onComplete = { [weak self] rect in
             self?.finish(with: rect)
         }
@@ -109,6 +116,7 @@ private final class InProcessSelectionView: NSView {
             }
         }
     }
+    var onSelectionChanged: ((CGRect) -> Void)?
     var onComplete: ((CGRect?) -> Void)?
 
     private let backgroundImageView: NonInteractiveImageView
@@ -165,12 +173,22 @@ private final class InProcessSelectionView: NSView {
     override func mouseDragged(with event: NSEvent) {
         guard isDragging else { return }
         let current = convert(event.locationInWindow, from: nil)
-        selectionRect = CGRect(
+        let rect = CGRect(
             x: min(startPoint.x, current.x),
             y: min(startPoint.y, current.y),
             width: abs(current.x - startPoint.x),
             height: abs(current.y - startPoint.y)
         )
+        selectionRect = rect
+        if rect.width >= 16, rect.height >= 16 {
+            let screenRect = CGRect(
+                x: rect.origin.x + screenOrigin.x,
+                y: screenOrigin.y + bounds.height - rect.maxY,
+                width: rect.width,
+                height: rect.height
+            )
+            onSelectionChanged?(screenRect)
+        }
     }
 
     override func mouseUp(with event: NSEvent) {

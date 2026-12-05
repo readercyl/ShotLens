@@ -15,9 +15,14 @@ enum SemanticTextGrouper {
             )
         }
         let rows = makeRows(from: readable)
+        let sortedHeights = rows.map(\.boundingBox.height).filter { $0 > 0 }.sorted()
+        // 仅在 3 行及以上取下中位数作为正文行高基准，避免“1 标题 + 1 正文”两行场景被标题拉高基准。
+        let medianRowHeight: CGFloat = sortedHeights.count >= 3
+            ? sortedHeights[(sortedHeights.count - 1) / 2]
+            : 0
         var groups: [FlowGroup] = []
         for row in rows {
-            if let index = groups.indices.last(where: { groups[$0].canAppend(row) }) {
+            if let index = groups.indices.last(where: { groups[$0].canAppend(row, medianRowHeight: medianRowHeight) }) {
                 groups[index].append(row)
             } else {
                 groups.append(FlowGroup(row))
@@ -118,7 +123,7 @@ private struct FlowGroup {
         boundingBox = boundingBox.union(row.boundingBox)
     }
 
-    func canAppend(_ row: TextRow) -> Bool {
+    func canAppend(_ row: TextRow, medianRowHeight: CGFloat = 0) -> Bool {
         guard let previous = rows.last else { return false }
         let previousBlock = previous.textBlock
         let nextBlock = row.textBlock
@@ -126,6 +131,13 @@ private struct FlowGroup {
         let nextRect = row.boundingBox
         let minHeight = max(1, min(previousRect.height, nextRect.height))
         let maxHeight = max(1, max(previousRect.height, nextRect.height))
+        // Vision OCR 对无下伸字母（g/p/q/y）的行会紧贴裁框，导致相邻两行高度都偏矮、
+        // 正常 1.4x–1.7x 行距被误算为 verticalGap/minHeight > 1.0。
+        // 仅当两行都低于文档正文下中位行高且字号相近（ratio >= 0.68）时，才以中位行高作参考，绝不借此拉高标题行距上限。
+        let useMedianReference = medianRowHeight > maxHeight
+            && minHeight / medianRowHeight >= 0.68
+        let referenceHeight = useMedianReference ? medianRowHeight : minHeight
+
         let nextStartsListItem = nextBlock.text.startsWithListMarker
         let continuesSentence = !nextStartsListItem && (
             nextBlock.text.startsWithLowercaseLetter
@@ -146,29 +158,44 @@ private struct FlowGroup {
 
         let horizontalOverlap = max(0, min(previousRect.maxX, nextRect.maxX) - max(previousRect.minX, nextRect.minX))
         let minWidth = max(1, min(previousRect.width, nextRect.width))
-        let leftAligned = abs(previousRect.minX - nextRect.minX) <= max(18, minHeight * 1.25)
-        let tightlyLeftAligned = abs(previousRect.minX - nextRect.minX) <= max(10, minHeight * 0.45)
+        let leftAligned = abs(previousRect.minX - nextRect.minX) <= max(18, referenceHeight * 1.25)
+        let tightlyLeftAligned = abs(previousRect.minX - nextRect.minX) <= max(10, referenceHeight * 0.45)
         let centerAligned = abs(previousRect.midX - nextRect.midX) <= max(20, minWidth * 0.22)
         let stronglyOverlapping = horizontalOverlap / minWidth >= 0.55
         let modestIndent = nextRect.minX >= previousRect.minX
-            && nextRect.minX - previousRect.minX <= minHeight * 2.2
+            && nextRect.minX - previousRect.minX <= referenceHeight * 2.2
         guard leftAligned || centerAligned || stronglyOverlapping || modestIndent else { return false }
 
-        let baseGap = max(4, minHeight * 0.35)
+        let baseGap = max(4, referenceHeight * 0.35)
         if verticalGap <= baseGap { return !nextStartsListItem }
-        if continuesSentence && verticalGap <= max(10, minHeight * 0.95) {
-            return true
+        if continuesSentence {
+            // 仅在上一行未以句末标点收尾、视觉样式一致、字号一致且严格左对齐时，
+            // 对无下伸字母紧裁续句尾行放宽至 1.25x，防止跨段把小写开头新段落（如 "macOS..." / "npm..."）或代码块误并进来。
+            let canUseDescenderlessContinuationBoost = tightlyLeftAligned
+                && !previousBlock.text.endsWithTerminalPunctuation
+                && minHeight / maxHeight >= 0.73
+                && previousBlock.visualStyle.isCompatible(with: nextBlock.visualStyle, strict: false)
+            let continuationGapLimit = canUseDescenderlessContinuationBoost
+                ? max(12, referenceHeight * 1.25)
+                : max(10, referenceHeight * 0.95)
+            if verticalGap <= continuationGapLimit {
+                return true
+            }
         }
-        // 现代网页/文档正文常见 1.4x–1.8x 行距，同一段落的换行可能以大写句首或数字开头（如 2000.）。
-        // 仅当下一行不是列表项、严格左对齐、字号与样式一致、上一行已铺开至正文宽度且行距小于常见段间距时合并，
-        // 避免把独立标题、列表项、日期指标或短标签误并入正文。
+        // 现代网页/文档正文常见 1.4x–1.8x 行距，同一段落的换行可能以大写句首或数字开头（如 2000.）；
+        // Vision OCR 对含/不含下伸字母（g/p/q/y）的同行正文紧贴裁框时高度比约 0.74–0.76，取 0.73 并在低于 0.78 时强制严格样式兼容，
+        // 避免把独立 H3 标题、指标标题、列表项或短标签误并入正文。
+        let heightRatio = minHeight / maxHeight
+        let styleAllowsWrappedProse = heightRatio >= 0.78
+            || previousBlock.visualStyle.isCompatible(with: nextBlock.visualStyle, strict: true)
         let continuesWrappedProse = !nextStartsListItem
             && tightlyLeftAligned
-            && minHeight / maxHeight >= 0.78
+            && heightRatio >= 0.73
+            && styleAllowsWrappedProse
             && previousBlock.text.count >= 24
-            && previousRect.width >= minHeight * 10
+            && previousRect.width >= referenceHeight * 10
             && previousRect.width >= nextRect.width * 0.75
-            && verticalGap <= max(10, minHeight * 0.78)
+            && verticalGap <= max(10, referenceHeight * 0.82)
         return continuesWrappedProse
     }
 }
@@ -343,5 +370,12 @@ private extension String {
         let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
         guard let last = trimmed.last else { return false }
         return ",;:/–—-(&".contains(last)
+    }
+
+    var endsWithTerminalPunctuation: Bool {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'”’)]）】"))
+        guard let last = trimmed.last else { return false }
+        return ".!?。！？".contains(last)
     }
 }

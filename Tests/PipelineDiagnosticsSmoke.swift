@@ -7,6 +7,7 @@ struct PipelineDiagnosticsSmoke {
         try assertFailurePresentation()
         try assertAttemptGate()
         try assertDiagnosticRedaction()
+        try assertTestLogIsolation()
         print("Pipeline diagnostics smoke test passed.")
     }
 
@@ -70,12 +71,18 @@ struct PipelineDiagnosticsSmoke {
         let fields = ShotLensLogger.sanitizedFieldsForTesting([
             "stage": "translation",
             "duration_ms": "120",
+            "cache_hit": "pretranslate_full",
+            "pretranslate_hit": "6/6",
+            "pretranslate_count": "6",
             "source_text": "private OCR text",
             "response_body": "private provider body",
             "api_key": "secret-key"
         ])
         guard fields["stage"] == "translation",
               fields["duration_ms"] == "120",
+              fields["cache_hit"] == "pretranslate_full",
+              fields["pretranslate_hit"] == "6/6",
+              fields["pretranslate_count"] == "6",
               fields["source_text"] == nil,
               fields["response_body"] == nil,
               fields["api_key"] == nil else {
@@ -86,6 +93,21 @@ struct PipelineDiagnosticsSmoke {
         guard metadata["error_code"] == "test.private",
               !metadata.values.contains(where: { $0.contains("private response body") }) else {
             throw TestFailure("Diagnostics must never serialize localized error descriptions")
+        }
+    }
+
+    private static func assertTestLogIsolation() throws {
+        // 无 ShotLens App Bundle ID 的 CLI/测试进程绝不能写入用户生产日志 ~/Library/Logs/ShotLens
+        let dir = ShotLensLogger.diagnosticDirectoryURL.path
+        guard !dir.hasSuffix("/Library/Logs/ShotLens") else {
+            throw TestFailure("Headless CLI tests must isolate diagnostic logs from production directory, got \(dir)")
+        }
+        let customOverride = ProcessInfo.processInfo.environment["SHOTLENS_LOG_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if customOverride.isEmpty {
+            guard dir.contains("ShotLens-TestLogs") else {
+                throw TestFailure("Default headless CLI test log path must use ShotLens-TestLogs, got \(dir)")
+            }
         }
     }
 }

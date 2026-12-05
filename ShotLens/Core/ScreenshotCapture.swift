@@ -71,7 +71,8 @@ struct ScreenshotCapture {
         frozenSnapshot: FrozenScreenshot,
         selection rect: CGRect,
         userSelection: CGRect? = nil,
-        writesPNG: Bool = true
+        writesPNG: Bool = true,
+        normalizesImage: Bool = true
     ) throws -> CapturedScreenshot? {
         let scaleX = CGFloat(frozenSnapshot.image.width) / max(frozenSnapshot.screenRect.width, 1)
         let scaleY = CGFloat(frozenSnapshot.image.height) / max(frozenSnapshot.screenRect.height, 1)
@@ -100,11 +101,16 @@ struct ScreenshotCapture {
             throw ScreenshotCaptureError.emptyImage
         }
 
-        let normalizedImage = normalizedCopy(of: croppedImage) ?? croppedImage
+        let finalImage: CGImage
+        if normalizesImage || writesPNG {
+            finalImage = normalizedCopy(of: croppedImage) ?? croppedImage
+        } else {
+            finalImage = croppedImage
+        }
         let outputURL: URL?
         if writesPNG {
             let url = temporaryPNGURL()
-            try writePNG(normalizedImage, to: url)
+            try writePNG(finalImage, to: url)
             outputURL = url
         } else {
             outputURL = nil
@@ -118,7 +124,7 @@ struct ScreenshotCapture {
         ).intersection(CGRect(x: 0, y: 0, width: cropRect.width, height: cropRect.height))
 
         return CapturedScreenshot(
-            image: normalizedImage,
+            image: finalImage,
             screenRect: CGRect(x: frozenSnapshot.screenRect.minX + minX / scaleX,
                                y: frozenSnapshot.screenRect.maxY - maxY / scaleY,
                                width: cropRect.width / scaleX, height: cropRect.height / scaleY),

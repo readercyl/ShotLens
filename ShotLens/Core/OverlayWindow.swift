@@ -84,6 +84,7 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
     private var isShowingTranslation = true
     private var isPinned = false
     private var isRetranslating = false
+    private var retranslateHint = "重新翻译"
     private var controlPhase: OverlayControlPhase = .processing
     private var translationStatusMessage = "翻译完成"
     var translationStartedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
@@ -191,16 +192,9 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
     }
 
     @MainActor
-    func silentlyRefineTranslatedBlocks(_ blocks: [TranslatedBlock]) {
-        guard controlPhase == .success, !isRetranslating, !blocks.isEmpty else { return }
-        guard let contentView else { return }
-        let currentTexts = contentView.translatedBlocks.map(\.translatedText)
-        let updatedTexts = blocks.map(\.translatedText)
-        guard currentTexts != updatedTexts else { return }
-        contentView.setTranslatedBlocks(blocks)
-        if isShowingTranslation {
-            contentView.displayIfNeeded()
-        }
+    func setRetranslateHint(_ hint: String) {
+        retranslateHint = hint
+        saveWindow?.setRetranslateHint(hint)
     }
 
     @discardableResult
@@ -344,7 +338,7 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
         guard !isRetranslating else { return }
         isRetranslating = true
         translationStartedUptime = ProcessInfo.processInfo.systemUptime
-        setProcessing("正在重新翻译...")
+        setProcessing(retranslateHint == "大模型精译" ? "正在云端精译..." : "正在重新翻译...")
         onRetranslate?()
     }
 
@@ -495,6 +489,7 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
             return
         }
         let window = OverlaySaveWindow(statusFrame: statusWindow.frame)
+        window.setRetranslateHint(retranslateHint)
         window.onCopyText = { [weak self] in
             self?.copyTranslatedTextToClipboard()
         }
@@ -1155,6 +1150,10 @@ private final class OverlaySaveWindow: NSPanel {
 
     override var canBecomeKey: Bool { true }
 
+    func setRetranslateHint(_ hint: String) {
+        saveView.setRetranslateHint(hint)
+    }
+
     func updateStatusFrame(_ statusFrame: CGRect) {
         setFrame(Self.frame(for: statusFrame), display: true)
     }
@@ -1422,6 +1421,11 @@ private final class StatusActionButtonsView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func setRetranslateHint(_ hint: String) {
+        retranslateButton.toolTip = hint
+        retranslateButton.setAccessibilityLabel(hint)
     }
 
     override func layout() {
@@ -2694,6 +2698,7 @@ fileprivate enum OverlayDisplayMode {
 private extension String {
     var shortStatusText: String {
         if contains("识别") { return "正在识别" }
+        if contains("精译") { return "正在云端精译" }
         if contains("翻译") { return "正在翻译" }
         return self
     }
